@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Bluetooth, Check, ChevronDown, CircleHelp, ExternalLink, Headphones, Laptop, Link2, LoaderCircle, Power, RefreshCw, Settings2, Volume2, Waves, X } from 'lucide-react';
+import { Bluetooth, BluetoothOff, Check, ChevronDown, CircleHelp, ExternalLink, Headphones, Laptop, Link2, LoaderCircle, Power, RefreshCw, Settings2, Volume2, Waves, X } from 'lucide-react';
 import { ListeningMode, type AppState, type Command, type DesktopAPI, type Headset } from './shared/types';
 import { createDemoAPI } from './shared/demo';
 import { supportedDevice } from './shared/models';
 import { productForDevice } from './shared/products';
-import { SonyAmbient, SonyEqualizer, SonyFeatures } from './SonyControls';
+import { SonyAmbient, SonyEqualizer, SonyFeatures, useResetOnChange } from './SonyControls';
 import { UpdateStatus, useUpdates } from './UpdateStatus';
 import './style.css';
 
@@ -36,6 +36,12 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
     <div className="modal-header"><h2>{title}</h2><button autoFocus className="icon-button" aria-label={`Close ${title.toLowerCase()}`} onClick={onClose}><X size={18}/></button></div>
     <div className="modal-body">{children}</div>
   </dialog>;
+}
+// Identified models are confirmed by their identity. An unidentified device needs the user's explicit OK
+// before any headset protocol packets are sent to it.
+function confirmDevice(device: Headset | null | undefined) {
+  if (device && supportedDevice(device)) return true;
+  return window.confirm(`MomoBose could not identify "${device?.name ?? 'this device'}". Only continue if these are your Bose QuietComfort 45 headphones. Sending controls to another device could misbehave.\n\nAre these your QC45?`);
 }
 function DeviceChooser({ devices, selected, name, disabled, connected, onSelect, onRefresh }: { devices: Headset[]; selected: string; name: string; disabled: boolean; connected: boolean; onSelect: (address: string) => void; onRefresh: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
@@ -133,7 +139,7 @@ function VolumeControl({ value, writable, available, muted, busy, onApply }: { v
 }
 function EqControl({ values, disabled, onApply }: { values: [number, number, number] | null; disabled: boolean; onApply: (values: [number, number, number]) => Promise<void> }) {
   const [draft, setDraft] = useState<[number, number, number]>(values ?? [0, 0, 0]);
-  useEffect(() => { setDraft(values ?? [0, 0, 0]); }, [values?.join(',')]);
+  useResetOnChange(String(values?.join(',')), () => setDraft(values ?? [0, 0, 0]));
   const changed = values !== null && draft.some((v, i) => v !== values[i]);
   return <section className="control-card eq-section" aria-label="Equalizer">
     <div className="section-label"><h3>Equalizer</h3><button className="text-button" disabled={disabled || !values || draft.every(v => v === 0)} onClick={() => setDraft([0, 0, 0])}>Reset to flat</button></div>
@@ -187,21 +193,24 @@ export default function App() {
   const modeLabel = state.settings.mode === ListeningMode.Quiet ? 'Quiet' : state.settings.mode === ListeningMode.Aware ? 'Aware' : sony && state.settings.mode === ListeningMode.Off ? 'Noise control is off.' : state.settings.mode !== null ? 'Custom mode' : 'Unavailable';
   const ready = state.audio.available && state.audio.isDefault;
   const selectedAudio = device?.address === state.device?.address;
-  const canConnect = Boolean(selected && (!device?.productId || supportedDevice(device)));
+  // The computer's own Bluetooth: while it is off or missing, connecting cannot work.
+  const radioOff = state.bluetooth === 'off' || state.bluetooth === 'unavailable';
+  const radioMessage = state.bluetooth === 'unavailable' ? 'No Bluetooth adapter was found on this computer.' : `Bluetooth is turned off on this ${state.platform === 'darwin' ? 'Mac' : 'PC'}. Turn it on to connect your headphones.`;
+  const canConnect = Boolean(selected && !radioOff && (!device?.productId || supportedDevice(device)));
   const feedback = (error || state.notice || state.busy) && <div className={`message-strip ${error ? 'error-message' : ''}`} role={error ? 'alert' : 'status'}>{working ? <LoaderCircle size={15} className="spin"/> : <CircleHelp size={16}/>}<span>{error ?? state.busy ?? state.notice}</span>{error && <button className="icon-button" aria-label="Dismiss error" onClick={() => { setLocalError(null); void run({ type: 'dismissError' }); }}><X size={16}/></button>}</div>;
   return <div className={`app-shell ${isWidget ? 'widget' : ''} ${state.platform === 'darwin' ? 'on-mac' : ''} ${window.momoBose && state.platform === 'darwin' ? 'native-material' : ''}`}>
     <header className="app-header"><div className="wordmark"><span>MomoBose</span></div><div className="header-right">{state.demo && <span className="demo-tag">Demo · no device changes</span>}<button className="preferences-button" title="Preferences" aria-label="Preferences" aria-haspopup="dialog" aria-expanded={preferences} onClick={() => showPreferences(true)}><Settings2 size={16}/><span>Preferences</span></button></div></header>
     <main className="main-content">
       <section className="device-section" aria-label="Your headphones">
-        <div className="device-heading"><DeviceChooser devices={state.devices} selected={selected} name={device?.name ?? 'Choose headphones'} disabled={working} connected={connected} onSelect={address => { setSelected(address); if (connected && address !== state.device?.address) void run({ type: 'connect', address, confirmedQc45: true }); }} onRefresh={() => run({ type: 'discover' })}/><div className="device-model"><Bluetooth size={13}/><span>{product.name}</span></div></div>
+        <div className="device-heading"><DeviceChooser devices={state.devices} selected={selected} name={device?.name ?? 'Choose headphones'} disabled={working} connected={connected} onSelect={address => { setSelected(address); if (connected && address !== state.device?.address) { const target = state.devices.find(d => d.address === address); if (confirmDevice(target)) void run({ type: 'connect', address, confirmedQc45: true }); } }} onRefresh={() => run({ type: 'discover' })}/><div className="device-model"><Bluetooth size={13}/><span>{product.name}</span></div></div>
         <div className={`device-visual ${product.image && !imageFailed ? 'has-product-image' : ''}`}>
           {product.image && !imageFailed ? <img className="product-image" src={product.image} alt={product.name} onError={() => setImageFailed(true)}/> : airpods ? <AirPodsIllustration max={product.form === 'headphones'} pro={product.id.includes('pro')}/> : <div className="device-placeholder"><Headphones size={76} strokeWidth={1}/><span>{sony ? product.shortName : device ? 'Product image unavailable' : 'Choose your headphones'}</span></div>}
         </div>
-        <div className={`status-label ${ready ? 'ready' : connected ? 'partial' : ''}`} role="status"><span className="status-dot"/>{ready ? 'Connected to this computer' : state.connection === 'connecting' ? 'Connecting controls…' : connected ? 'Settings connected · audio not selected' : state.audio.available ? 'Audio connected · controls offline' : 'Disconnected'}</div>
+        <div className={`status-label ${ready ? 'ready' : connected ? 'partial' : ''}`} role="status"><span className="status-dot"/>{ready ? 'Connected to this computer' : state.connection === 'connecting' ? 'Connecting controls…' : connected ? 'Settings connected · audio not selected' : state.audio.available ? 'Audio connected · controls offline' : radioOff ? (state.bluetooth === 'off' ? 'Bluetooth is off' : 'No Bluetooth adapter') : 'Disconnected'}</div>
         {connected && (!airpods || !isWidget) && <div className="battery-label"><div className="battery-outline"><span style={{ width: `${state.settings.battery ?? 0}%` }}/></div><strong>{state.settings.battery !== null ? `${state.settings.battery}%` : '—'}</strong><span>{state.settings.battery !== null ? 'battery' : 'Battery unavailable'}</span></div>}
         <VolumeControl value={selectedAudio ? state.audio.volume : null} writable={selectedAudio && state.audio.volumeWritable} available={selectedAudio && state.audio.available} muted={state.audio.muted} busy={working} onApply={value => run({ type: 'volume', value })}/>
 
-        <div className="device-actions"><button aria-label={state.connection === 'connecting' ? 'Connecting…' : connected ? 'Disconnect from this computer' : 'Connect to this computer'} className={`connect-button ${connected ? 'connected-button' : ''}`} disabled={working || (!connected && !canConnect)} onClick={() => void run(connected ? { type: 'disconnect' } : { type: 'connect', address: selected, confirmedQc45: true })}>{working && !connected ? <LoaderCircle size={16} className="spin"/> : connected ? <Power size={15}/> : <Bluetooth size={16}/>}<span>{state.connection === 'connecting' ? 'Connecting…' : connected ? 'Disconnect' : state.audio.available && !airpods ? 'Connect controls' : 'Connect'}</span></button><button className="device-settings text-button" onClick={() => void run({ type: 'openSettings', page: 'bluetooth' })}>Bluetooth settings <ExternalLink size={12}/></button></div>
+        <div className="device-actions"><button aria-label={state.connection === 'connecting' ? 'Connecting…' : connected ? 'Disconnect from this computer' : 'Connect to this computer'} className={`connect-button ${connected ? 'connected-button' : ''}`} disabled={working || (!connected && !canConnect)} onClick={() => { if (connected) void run({ type: 'disconnect' }); else if (confirmDevice(device)) void run({ type: 'connect', address: selected, confirmedQc45: true }); }}>{working && !connected ? <LoaderCircle size={16} className="spin"/> : connected ? <Power size={15}/> : <Bluetooth size={16}/>}<span>{state.connection === 'connecting' ? 'Connecting…' : connected ? 'Disconnect' : state.audio.available && !airpods ? 'Connect controls' : 'Connect'}</span></button><button className="device-settings text-button" onClick={() => void run({ type: 'openSettings', page: 'bluetooth' })}>Bluetooth settings <ExternalLink size={12}/></button></div>
       </section>
       <div className="controls-section">
         <div className="controls-heading"><div><h2>{airpods ? 'Your AirPods' : 'Sound'}</h2><p>{airpods ? 'Audio and battery at a glance.' : connected ? 'Adjust the sound of your headphones.' : 'Connect headphone controls to adjust sound settings.'}</p></div></div>
@@ -227,6 +236,7 @@ export default function App() {
         <div className={`audio-state ${ready ? 'audio-ready' : ''}`}><Laptop size={19}/><div><strong>{ready ? 'Computer audio is ready' : state.audio.available ? 'Select your headphone output' : connected ? 'Waiting for headphone audio' : 'No headphone audio connected'}</strong><span>{ready ? `${state.audio.name ?? device?.name ?? product.shortName} is your default audio output.` : state.audio.available ? 'Choose these headphones as your output in Sound settings.' : connected ? 'Bluetooth controls are connected. Select your headphones in Sound settings.' : 'Turn on your headphones, then connect to this computer.'}</span></div>{state.audio.available && !ready && <button className="text-button" disabled={working} onClick={() => void run({ type: 'selectOutput' })}>Use here</button>}{(connected || state.audio.available) && <button className="icon-button" aria-label="Open Sound settings" title="Sound settings" onClick={() => void run({ type: 'openSettings', page: 'sound' })}><ExternalLink size={15}/></button>}</div>
       </div>
     </main>
+    {radioOff && <div className="message-strip bluetooth-off" role="status"><BluetoothOff size={16}/><span>{radioMessage}</span>{state.bluetooth === 'off' && <button className="text-button" onClick={() => void run({ type: 'openSettings', page: 'bluetooth' })}>Bluetooth settings <ExternalLink size={12}/></button>}</div>}
     {!preferences && !diagnostics && !sourceManager && feedback}
     {!preferences && <UpdateStatus state={updateState} api={api?.updates}/>}
     <footer className="app-footer"><span className="firmware-label">{state.demo ? 'Demo preview' : `MomoBose ${state.version}`}<span className="footer-separator">·</span>{state.settings.firmware && connected ? `Firmware ${state.settings.firmware.split('-')[0]}` : 'Desktop audio companion'}</span><div>{isWidget ? <button className="text-button" onClick={() => void run({ type: 'showWindow' })}>All controls <ExternalLink size={13}/></button> : <><button className="text-button" disabled={working || !device} onClick={() => void run({ type: 'refresh' })}><RefreshCw size={13} className={working ? 'spin' : ''}/>Refresh</button><button className="text-button" aria-haspopup="dialog" aria-expanded={diagnostics} onClick={() => showDiagnostics(true)}>Connection details <ChevronDown size={13}/></button></>}</div></footer>

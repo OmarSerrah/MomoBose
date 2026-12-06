@@ -79,7 +79,7 @@ export class SonyHeadset extends EventEmitter {
   private active = false;
   private sequence = 0;
   private lastReceived: SonyFrame | null = null;
-  private pending: { type: number; sequence: number; opcode?: number; inquiry?: number; ack: boolean; response?: Buffer; resolve: (data: Buffer) => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | null = null;
+  private pending: { type: number; sequence: number; opcode?: number; inquiry?: number; ack: boolean; bytes: string; retried: boolean; response?: Buffer; resolve: (data: Buffer) => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | null = null;
   private protocol: SonyProtocol = 'v1';
   private functions = new Set<number>();
   private noise: Buffer | null = null;
@@ -98,7 +98,8 @@ export class SonyHeadset extends EventEmitter {
     super();
     transport.on('data', (hex: string) => {
       if (!this.active) return;
-      for (const frame of this.decoder.push(Buffer.from(hex, 'hex'))) this.receive(frame);
+      try { for (const frame of this.decoder.push(Buffer.from(hex, 'hex'))) this.receive(frame); }
+      catch (error) { this.emit('diagnostic', (error as Error).message); }
     });
     transport.on('disconnected', () => { if (this.active) this.invalidate(new Error('Sony headphones disconnected. Turn them on and reconnect.')); });
   }
@@ -109,7 +110,9 @@ export class SonyHeadset extends EventEmitter {
       return;
     }
     if (![0x0c, 0x0e].includes(frame.type)) return;
-    void this.transport.request('write', { hex: sonyPacket(1, frame.sequence ^ 1).toString('hex') }).catch(error => this.invalidate(error));
+    // Never let a failed ACK write become an unhandled rejection or synchronous throw.
+    try { void Promise.resolve(this.transport.request('write', { hex: sonyPacket(1, frame.sequence ^ 1).toString('hex') })).catch(error => this.invalidate(error)); }
+    catch (error) { this.invalidate(error as Error); }
     // Retransmissions must be acknowledged again, without reapplying stale state.
     if (this.lastReceived?.sequence === frame.sequence && this.lastReceived.type === frame.type && this.lastReceived.payload.equals(frame.payload)) return;
     this.lastReceived = frame;
@@ -133,14 +136,31 @@ export class SonyHeadset extends EventEmitter {
     if (!this.active) return Promise.reject(new Error('Connect Sony controls first.'));
     if (this.pending) return Promise.reject(new Error('A Sony command is already in progress.'));
     const sequence = this.sequence; this.sequence ^= 1;
+    const bytes = sonyPacket(type, sequence, payload).toString('hex');
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.invalidate(new Error('Sony controls did not respond. Close Sony Sound Connect on your phone, then reconnect.'));
-        void this.transport.request('close').catch(() => {});
-      }, this.timeout);
-      this.pending = { type, sequence, opcode, inquiry: opcode === undefined ? undefined : payload[1], ack: false, resolve, reject, timer };
-      void this.transport.request('write', { hex: sonyPacket(type, sequence, payload).toString('hex') }).catch(error => this.invalidate(error));
+      const p = this.pending = { type, sequence, opcode, inquiry: opcode === undefined ? undefined : payload[1], ack: false, bytes, retried: false as boolean, resolve, reject, timer: undefined as unknown as NodeJS.Timeout };
+      const send = () => {
+        clearTimeout(p.timer);
+        p.timer = setTimeout(() => {
+          if (this.pending !== p) return;
+          // MDR retransmits with the same sequence number; the headset re-acks duplicates.
+          if (!p.retried) { p.retried = true; send(); return; }
+          this.invalidate(new Error('Sony controls did not respond. Close Sony Sound Connect on your phone, then reconnect.'));
+          void this.transport.request('close').catch(() => {});
+        }, this.timeout);
+        void Promise.resolve(this.transport.request('write', { hex: bytes })).catch(error => this.invalidate(error));
+      };
+      send();
     });
+  }
+  private async confirm(read: () => Promise<unknown>, ok: () => boolean, message: string) {
+    // Settings apply asynchronously: read back a few times before declaring failure.
+    for (const delay of [0, 200, 300, 500]) {
+      if (delay) await new Promise(r => setTimeout(r, delay));
+      await read();
+      if (ok()) return;
+    }
+    requireValue(false, message);
   }
   private get(opcode: number, inquiry: number, type = 0x0c) { return this.exchange([opcode, inquiry], opcode + 1, type); }
   private observe({ type, payload: p }: SonyFrame) {
@@ -302,8 +322,8 @@ export class SonyHeadset extends EventEmitter {
     const payload = this.protocol === 'v1'
       ? [0x68, 2, mode === ListeningMode.Off ? 0 : 0x11, this.noise[3], mode === ListeningMode.Quiet ? 2 : 0, this.noise[5], Number(voice), mode === ListeningMode.Aware ? level : 0]
       : [0x68, 0x17, 1, mode === ListeningMode.Off ? 0 : 1, mode === ListeningMode.Aware ? 1 : 0, Number(voice), mode === ListeningMode.Aware ? level : 0];
-    await this.exchange(payload); await this.readMode();
-    requireValue(this.modeValue === mode && (mode !== ListeningMode.Aware || (this.sony.ambientLevel === level && this.sony.focusOnVoice === voice)), 'Sony did not confirm the requested listening mode.');
+    await this.exchange(payload);
+    await this.confirm(() => this.readMode(), () => this.modeValue === mode && (mode !== ListeningMode.Aware || (this.sony.ambientLevel === level && this.sony.focusOnVoice === voice)), 'Sony did not confirm the requested listening mode.');
   }
   async ambient(level: number, focusOnVoice: boolean) {
     requireValue(Number.isInteger(level) && level >= 1 && level <= 20 && typeof focusOnVoice === 'boolean', 'Ambient level must be between 1 and 20.');
@@ -315,19 +335,20 @@ export class SonyHeadset extends EventEmitter {
     const target = values ? this.presets.find(p => p.id === 0xa0)?.id : preset;
     requireValue(target !== undefined && this.presets.some(p => p.id === target), 'Choose a preset reported by these headphones.');
     await this.exchange([0x58, this.eqInquiry, target, values ? 6 : 0, ...(values?.map(v => v + 10) ?? [])]);
-    this.sony.equalizer = null;
-    await this.get(0x56, this.eqInquiry);
-    const actual = this.sony.equalizer as SonySettings['equalizer'];
-    requireValue(actual && actual.preset === target && (!values || actual.values.every((v, i) => v === values[i])), 'Sony did not confirm the equalizer change.');
+    await this.confirm(async () => { this.sony.equalizer = null; await this.get(0x56, this.eqInquiry); }, () => {
+      const actual = this.sony.equalizer as SonySettings['equalizer'];
+      return Boolean(actual && actual.preset === target && (!values || actual.values.every((v, i) => v === values[i])));
+    }, 'Sony did not confirm the equalizer change.');
   }
   async multipoint(value: boolean) { await this.setSlot('multipoint', value); }
   private async setSlot(setting: 'multipoint' | 'touchSensor', value: boolean) {
     requireValue(typeof value === 'boolean' && this.slots.has(setting), 'This Sony setting is unavailable.');
     const slot = this.slots.get(setting)!;
     await this.exchange([0xd8, slot.slot, slot.settingType, this.protocol === 'v1' ? Number(value) : Number(!value)]);
-    if (setting === 'multipoint') this.multipointValue = null; else this.sony.touchSensor = null;
-    await this.get(0xd6, slot.slot);
-    requireValue((setting === 'multipoint' ? this.multipointValue : this.sony.touchSensor) === value, 'Sony did not confirm the switch change.');
+    await this.confirm(async () => {
+      if (setting === 'multipoint') this.multipointValue = null; else this.sony.touchSensor = null;
+      await this.get(0xd6, slot.slot);
+    }, () => (setting === 'multipoint' ? this.multipointValue : this.sony.touchSensor) === value, 'Sony did not confirm the switch change.');
   }
   async switch(setting: SonySwitch, value: boolean) {
     requireValue(['touchSensor', 'speakToChat', 'wearingDetection', 'dsee'].includes(setting) && typeof value === 'boolean' && this.sony[setting] !== null, 'This Sony setting is unavailable.');
@@ -335,9 +356,7 @@ export class SonyHeadset extends EventEmitter {
     const inquiry = setting === 'dsee' ? (this.protocol === 'v1' ? 2 : 1) : setting === 'speakToChat' ? (this.protocol === 'v1' ? 5 : 2) : (this.protocol === 'v1' ? 3 : 1);
     const encoded = setting === 'dsee' || this.protocol === 'v1' ? Number(value) : Number(!value);
     await this.exchange([setting === 'dsee' ? 0xe8 : 0xf8, inquiry, ...(this.protocol === 'v1' ? [0] : []), encoded]);
-    this.sony[setting] = null;
-    await this.get(setting === 'dsee' ? 0xe6 : 0xf6, inquiry);
-    requireValue(this.sony[setting] === value, 'Sony did not confirm the setting change.');
+    await this.confirm(async () => { this.sony[setting] = null; await this.get(setting === 'dsee' ? 0xe6 : 0xf6, inquiry); }, () => this.sony[setting] === value, 'Sony did not confirm the setting change.');
   }
   async eq(_values: number[]) { throw new Error('Use the Sony five-band equalizer and Clear Bass controls.'); }
   async sidetone(_value: number) { throw new Error('Sony WH-1000XM4/XM5 do not expose adjustable self voice.'); }

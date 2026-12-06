@@ -157,3 +157,21 @@ it('rejects malformed and duplicate Sony source identities', () => {
   const source = [...Buffer.from(localAddress), 1, 0];
   expect(() => parseSonySources(Buffer.from([0x37, 0, 2, ...source, ...source, 1]), 0, localAddress)).toThrow();
 });
+it('retransmits a missed command with the same sequence number before giving up', async () => {
+  const transport = new FakeSonyTransport('v1'), headset = new SonyHeadset(transport, 60); const lost = vi.fn(); headset.on('lost', lost);
+  await headset.connect(sonyAddress, false);
+  transport.dropNext = 1; const before = transport.packets.length;
+  await headset.readMode();
+  const writes = transport.packets.slice(before);
+  expect(writes).toHaveLength(2); expect(writes[0]).toEqual(writes[1]); expect(lost).not.toHaveBeenCalled();
+  transport.silence = true; await expect(headset.readMode()).rejects.toThrow('did not respond'); expect(lost).toHaveBeenCalledTimes(1);
+  transport.silence = false; await headset.connect(sonyAddress, false); expect(transport.packets.at(-1)!.sequence).toBe(0);
+});
+it('waits for a slowly applied Sony setting before failing', async () => {
+  const transport = new FakeSonyTransport('v1'), headset = new SonyHeadset(transport, 100);
+  await headset.connect(sonyAddress, false); await headset.read();
+  transport.ignoreChanges = true;
+  setTimeout(() => { transport.fields.set('214.209', Buffer.from([0xd7, 0xd1, 1, 0])); }, 100);
+  await headset.switch('touchSensor', false);
+  await expect(headset.switch('touchSensor', true)).rejects.toThrow('did not confirm');
+});

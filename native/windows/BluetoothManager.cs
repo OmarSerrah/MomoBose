@@ -1,8 +1,29 @@
 // Adapted from Jeremy Leff's MIT-licensed BT Audio Tray. See THIRD_PARTY_NOTICES.md.
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace BTAudioTray;
+
+/// <summary>Short-lived single-value cache. Invalidate() also discards a load that was
+/// already in flight, so a result computed before a state change is never kept.</summary>
+internal sealed class TtlCache<T>(long ttlMilliseconds) where T : class
+{
+    readonly object gate = new();
+    T? value; long loadedAt; long loadedVersion; long version;
+    public void Invalidate() => Interlocked.Increment(ref version);
+    public T Get(Func<T> load)
+    {
+        lock (gate)
+        {
+            long seen = Interlocked.Read(ref version);
+            if (value != null && loadedVersion == seen && Environment.TickCount64 - loadedAt < ttlMilliseconds) return value;
+            var fresh = load();
+            value = fresh; loadedAt = Environment.TickCount64; loadedVersion = seen;
+            return fresh;
+        }
+    }
+}
 
 /// <summary>
 /// Connects and disconnects Bluetooth audio devices through the AUDIO DRIVER, not the
@@ -48,7 +69,14 @@ internal static class BluetoothManager
     /// when its endpoint is ACTIVE. We identify Bluetooth endpoints by their interface
     /// being a Bluetooth audio enumerator rather than a sound card.
     /// </summary>
-    public static List<BtDevice> GetBluetoothAudioDevices()
+    public static List<BtDevice> GetBluetoothAudioDevices() => new(deviceCache.Get(EnumerateBluetoothAudioDevices));
+
+    static readonly TtlCache<List<BtDevice>> deviceCache = new(2000);
+    // Endpoint id -> whether its KS filter is Bluetooth, valid for the state it was probed in.
+    static readonly ConcurrentDictionary<string, (bool IsBluetooth, int State)> endpointKinds = new();
+    public static void InvalidateCache() => deviceCache.Invalidate();
+
+    static List<BtDevice> EnumerateBluetoothAudioDevices()
     {
         var result = new List<BtDevice>();
         var defaultId = AudioManager.GetDefaultRenderEndpointId();
@@ -67,9 +95,9 @@ internal static class BluetoothManager
                     // Some Windows audio drivers do not expose the optional KS
                     // reconnect property. The paired Bluetooth container still
                     // identifies their audio endpoints without touching playback.
-                    if (!DeviceIdentity.IsBluetoothContainer(containerId) && !IsBluetoothEndpoint(device)) continue;
                     device.GetId(out string id);
                     device.GetState(out int state);
+                    if (!DeviceIdentity.IsBluetoothContainer(containerId) && !IsBluetoothEndpointCached(id, state, device)) continue;
                     string name = GetFriendlyName(device);
                     result.Add(new BtDevice(id, name, state == DEVICE_STATE_ACTIVE, containerId, id == defaultId));
                 }
@@ -94,6 +122,14 @@ internal static class BluetoothManager
     /// devices (Voicemeeter, HD Audio, etc.) return ERROR_NOT_FOUND; only Bluetooth audio
     /// drivers respond. This is far more reliable than sniffing device-path strings.
     /// </summary>
+    private static bool IsBluetoothEndpointCached(string id, int state, IMMDevice device)
+    {
+        if (endpointKinds.TryGetValue(id, out var known) && known.State == state) return known.IsBluetooth;
+        bool isBluetooth = IsBluetoothEndpoint(device);
+        endpointKinds[id] = (isBluetooth, state);
+        return isBluetooth;
+    }
+
     private static bool IsBluetoothEndpoint(IMMDevice device)
     {
         IKsControl? ks = null;

@@ -42,6 +42,10 @@ jobs:
     env:
       MOMOBOSE_TARGET_ARCH: ${{ matrix.arch }}
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      # electron-builder skips signing on pull requests by default. macOS builds use
+      # free ad-hoc signing (identity "-"), which needs no secrets, and packaging
+      # verifies that signature, so keep signing on for PR builds.
+      CSC_FOR_PULL_REQUEST: 'true'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

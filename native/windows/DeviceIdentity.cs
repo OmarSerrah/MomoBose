@@ -11,23 +11,27 @@ internal static class DeviceIdentity
     internal record Identity(Guid ContainerId, int? VendorId, int? ProductId);
     static Dictionary<string, Identity> cached = new(StringComparer.OrdinalIgnoreCase);
     static long refreshed = -5000;
+    static readonly object gate = new();
     public static Identity? Find(string address)
     {
-        Refresh();
-        return cached.GetValueOrDefault(address.Replace(":", "").Replace("-", ""));
+        return Refresh().GetValueOrDefault(address.Replace(":", "").Replace("-", ""));
     }
     public static bool IsBluetoothContainer(Guid? containerId)
     {
         if (!containerId.HasValue || containerId == Guid.Empty) return false;
-        Refresh();
-        return cached.Values.Any(identity => identity.ContainerId == containerId);
+        return Refresh().Values.Any(identity => identity.ContainerId == containerId);
     }
-    static void Refresh()
+    // The dictionary is replaced, never mutated, so a returned snapshot is safe to read unlocked.
+    static Dictionary<string, Identity> Refresh()
     {
-        if (Environment.TickCount64 - refreshed >= 5000)
+        lock (gate)
         {
-            cached = Resolve(ReadNodes());
-            refreshed = Environment.TickCount64;
+            if (Environment.TickCount64 - refreshed >= 5000)
+            {
+                cached = Resolve(ReadNodes());
+                refreshed = Environment.TickCount64;
+            }
+            return cached;
         }
     }
 

@@ -26,7 +26,7 @@ it('preserves independently connected audio after a failed control connection an
     await controller.start(); await vi.advanceTimersByTimeAsync(0);
     expect((await controller.execute({ type: 'connect', address, confirmedQc45: true })).ok).toBe(false);
     expect(controller.state.audio.volume).toBe(42); expect(controller.state.audio.available).toBe(true);
-    await vi.advanceTimersByTimeAsync(500); expect(controller.state.error).toBeNull();
+    await vi.advanceTimersByTimeAsync(2000); expect(controller.state.error).toBeNull();
     expect(controller.state.connection).toBe('disconnected'); expect(controller.state.audio.volumeWritable).toBe(true);
   } finally { controller.stop(); vi.useRealTimers(); }
 });
@@ -46,11 +46,11 @@ it('observes AirPods connected later through macOS without sending connection or
   vi.spyOn(transport, 'request').mockImplementation((method, params) => method === 'list' ? Promise.resolve(present ? [{ address, name: 'Renamed', vendorId: 0x004c, productId: 0x2024, connected: true }] : []) : request(method, params));
   const controller = new Controller(transport, defaultPreferences, () => {}, 'darwin', { read: async () => ({ ...emptySettings(), battery: 82 }) });
   try {
-    await controller.start(); present = true; await vi.advanceTimersByTimeAsync(5500);
+    await controller.start(); present = true; await vi.advanceTimersByTimeAsync(12500);
     expect(controller.state.connection).toBe('connected'); expect(controller.state.audio.volume).toBe(42); expect(controller.state.settings.battery).toBe(82);
     expect(transport.nativeRequests.some(r => ['connect', 'reconnectAudio', 'selectOutput', 'volume'].includes(r.method))).toBe(false);
     expect(transport.writes).toHaveLength(0);
-    transport.audioReady = false; await vi.advanceTimersByTimeAsync(500);
+    transport.audioReady = false; await vi.advanceTimersByTimeAsync(2000);
     expect(controller.state.connection).toBe('disconnected'); expect(controller.state.settings.battery).toBeNull();
   } finally { controller.stop(); vi.useRealTimers(); }
 });

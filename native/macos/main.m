@@ -3,6 +3,9 @@
 #import <CoreAudio/CoreAudio.h>
 #import <math.h>
 #import <AppKit/AppKit.h>
+#import <signal.h>
+#import <unistd.h>
+#import <errno.h>
 
 // Optional identity getters: SDP records can omit Apple identity on renamed devices.
 @interface IOBluetoothDevice (MomoIdentity)
@@ -15,7 +18,33 @@ static void Emit(NSDictionary *object) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
     if (!data) return;
     NSMutableData *line = [data mutableCopy]; [line appendBytes:"\n" length:1];
-    [[NSFileHandle fileHandleWithStandardOutput] writeData:line];
+    const uint8_t *bytes = line.bytes; size_t remaining = line.length;
+    while (remaining > 0) {
+        ssize_t written = write(STDOUT_FILENO, bytes, remaining);
+        if (written > 0) { bytes += written; remaining -= (size_t)written; continue; }
+        if (written < 0 && errno == EINTR) continue;
+        if (written < 0 && errno == EAGAIN) { usleep(1000); continue; }
+        exit(0); // EPIPE or any other fatal error: the parent is gone.
+    }
+}
+// Keep a buffer alive briefly after cancelling an in-flight write the stack may still reference.
+static void RetainBriefly(id object) {
+    if (!object) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ (void)object; });
+}
+// The computer's Bluetooth radio. blueutil's power getter is the most reliable reading;
+// it is weak-linked, so the public powerState property is used if it is ever removed.
+extern int IOBluetoothPreferenceGetControllerPowerState(void) __attribute__((weak_import));
+static NSDictionary *AdapterState(void) {
+    IOBluetoothHostController *controller = [IOBluetoothHostController defaultController];
+    if (!controller) return @{ @"present": @NO, @"poweredOn": @NO };
+    BOOL on = IOBluetoothPreferenceGetControllerPowerState != NULL
+        ? IOBluetoothPreferenceGetControllerPowerState() != 0
+        : controller.powerState == kBluetoothHCIPowerStateON;
+    return @{ @"present": @YES, @"poweredOn": @(on) };
+}
+static BOOL IsBusyStatus(IOReturn status) {
+    return status == kIOReturnBusy || status == kIOReturnExclusiveAccess || status == kIOReturnNotReady || status == kIOReturnNoResources;
 }
 static NSString *Key(NSString *value) {
     return [[[value lowercaseString] componentsSeparatedByCharactersInSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet]] componentsJoinedByString:@""];
@@ -112,15 +141,39 @@ static NSDictionary *Audio(NSString *address, NSString *name, BOOL select, NSNum
 @property(nonatomic) BOOL existingOnly;
 @property(nonatomic, copy) NSString *serviceUuid;
 @property(nonatomic) BOOL sdpPending;
+@property(nonatomic) BOOL channelFlowStarted;
+@property(nonatomic) NSUInteger openAttempts;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *reconnects; // device key -> pending request ids
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableDictionary *> *writes; // token -> {request, data, remaining}
+@property(nonatomic) NSUInteger writeCounter;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, IOBluetoothDevice *> *deviceCache;
 - (void)handle:(NSDictionary *)request;
 - (void)close;
 @end
 
 @implementation BluetoothHelper
+- (instancetype)init {
+    if ((self = [super init])) {
+        _reconnects = [NSMutableDictionary dictionary]; _writes = [NSMutableDictionary dictionary]; _deviceCache = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
 - (void)finish:(NSNumber *)request result:(id)result { Emit(@{ @"id": request, @"result": result ?: @{} }); }
 - (void)fail:(NSNumber *)request message:(NSString *)message { Emit(@{ @"id": request, @"error": message ?: @"Bluetooth operation failed." }); }
 - (IOBluetoothDevice *)find:(NSString *)address {
-    for (IOBluetoothDevice *device in [IOBluetoothDevice pairedDevices]) if ([Key(device.addressString) isEqualToString:Key(address)]) return device;
+    NSString *key = [address isKindOfClass:[NSString class]] ? Key(address) : @"";
+    if (key.length) {
+        IOBluetoothDevice *cached = self.deviceCache[key];
+        if (cached && cached.isPaired) return cached;
+        [self.deviceCache removeObjectForKey:key];
+        if (key.length == 12) {
+            NSMutableArray *parts = [NSMutableArray array];
+            for (NSUInteger i = 0; i < 12; i += 2) [parts addObject:[key substringWithRange:NSMakeRange(i, 2)]];
+            IOBluetoothDevice *direct = [IOBluetoothDevice deviceWithAddressString:[parts componentsJoinedByString:@"-"]];
+            if (direct && direct.isPaired) { self.deviceCache[key] = direct; return direct; }
+        }
+        for (IOBluetoothDevice *device in [IOBluetoothDevice pairedDevices]) if ([Key(device.addressString) isEqualToString:key]) { self.deviceCache[key] = device; return device; }
+    }
     @throw Failure(@"Pair your headphones in Bluetooth settings first.");
 }
 - (NSDictionary *)metadata:(IOBluetoothDevice *)device {
@@ -165,36 +218,55 @@ static NSDictionary *Audio(NSString *address, NSString *name, BOOL select, NSNum
     }
     return result;
 }
+- (void)failWrites:(NSString *)message {
+    NSArray *pending = self.writes.allValues; [self.writes removeAllObjects];
+    for (NSDictionary *write in pending) { RetainBriefly(write[@"data"]); [self fail:write[@"request"] message:message]; }
+}
 - (void)close {
     self.generation++;
-    self.sdpPending = NO;
+    self.sdpPending = NO; self.channelFlowStarted = NO; self.openAttempts = 0;
     if (self.connectRequest) { [self fail:self.connectRequest message:@"Connection cancelled."]; self.connectRequest = nil; }
+    [self failWrites:@"Headphone settings are not connected."];
     IOBluetoothRFCOMMChannel *old = self.channel; self.channel = nil;
     [old setDelegate:nil]; [old closeChannel];
 }
+// Entry point once the baseband link is up: SDP query (completion-driven), then open RFCOMM.
 - (void)openSettingsChannel {
-    if (self.serviceUuid) {
-        if (self.sdpPending) return;
-        self.sdpPending = YES;
-        IOReturn status = [self.device performSDPQuery:self];
-        if (status) {
-            self.sdpPending = NO;
+    if (!self.connectRequest || self.channelFlowStarted) return;
+    self.channelFlowStarted = YES; self.openAttempts = 0;
+    self.sdpPending = YES;
+    NSUInteger generation = self.generation;
+    IOReturn status = [self.device performSDPQuery:self];
+    if (status) {
+        self.sdpPending = NO;
+        if (self.serviceUuid) {
             [self fail:self.connectRequest message:@"Could not discover Sony controls. Close Sony Sound Connect on your phone and reconnect."]; self.connectRequest = nil;
-        }
+        } else [self openResolvedSettingsChannel]; // Cached records are usually fine for the fixed Bose channel.
         return;
     }
-    NSUInteger generation = self.generation;
-    [self.device performSDPQuery:nil];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (self.generation != generation || !self.connectRequest) return;
-        [self openResolvedSettingsChannel];
-    });
+    if (!self.serviceUuid) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (self.generation != generation || !self.connectRequest || !self.sdpPending) return;
+            self.sdpPending = NO; [self openResolvedSettingsChannel];
+        });
+    }
 }
 - (void)sdpQueryComplete:(IOBluetoothDevice *)device status:(IOReturn)status {
     if (device != self.device || !self.connectRequest || !self.sdpPending) return;
     self.sdpPending = NO;
-    if (!status) [self openResolvedSettingsChannel];
+    if (!status || !self.serviceUuid) [self openResolvedSettingsChannel]; // Bose: attempt channel 8 even if SDP failed.
     else { [self fail:self.connectRequest message:@"Sony service discovery failed. Reconnect the headphones and close Sony Sound Connect on your phone."]; self.connectRequest = nil; }
+}
+// Retry shortly after a busy/not-yet-released RFCOMM open; bounded by the overall connect timeout.
+- (BOOL)scheduleOpenRetry {
+    if (!self.connectRequest || self.openAttempts >= 4) return NO;
+    NSUInteger attempt = ++self.openAttempts, generation = self.generation;
+    int64_t delay = (300 + 100 * (int64_t)MIN(attempt - 1, 2)) * NSEC_PER_MSEC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+        if (self.generation != generation || !self.connectRequest) return;
+        [self openResolvedSettingsChannel];
+    });
+    return YES;
 }
 - (void)openResolvedSettingsChannel {
         if (!self.connectRequest) return;
@@ -212,11 +284,23 @@ static NSDictionary *Audio(NSString *address, NSString *name, BOOL select, NSNum
         IOBluetoothRFCOMMChannel *opened = nil;
         IOReturn status = [self.device openRFCOMMChannelAsync:&opened withChannelID:channelID delegate:self];
         if (status) {
+            if (IsBusyStatus(status) && [self scheduleOpenRetry]) return;
             [self fail:self.connectRequest message:[NSString stringWithFormat:@"Could not open headphone settings (status %d). Close the headphone app on your phone, check Bluetooth permission, and retry.", status]];
             self.connectRequest = nil;
         } else self.channel = opened;
 }
 - (void)connectionComplete:(IOBluetoothDevice *)device status:(IOReturn)status {
+    // Pending reconnectAudio requests for this device.
+    NSString *key = Key(device.addressString);
+    NSMutableArray<NSNumber *> *pending = self.reconnects[key];
+    if (pending) {
+        [self.reconnects removeObjectForKey:key];
+        BOOL ok = status == kIOReturnSuccess || device.isConnected;
+        for (NSNumber *request in pending) {
+            if (ok) [self finish:request result:@{}];
+            else [self fail:request message:[NSString stringWithFormat:@"Could not reconnect headphones (status %d).", status]];
+        }
+    }
     if (device != self.device || !self.connectRequest) return;
     if (status == kIOReturnSuccess || device.isConnected) [self openSettingsChannel];
     else {
@@ -266,16 +350,53 @@ static NSDictionary *Audio(NSString *address, NSString *name, BOOL select, NSNum
                 if (![scanner scanHexInt:&value] || !scanner.isAtEnd) @throw Failure(@"Invalid headphone packet.");
                 uint8_t byte = (uint8_t)value; [bytes appendBytes:&byte length:1];
             }
-            Check([self.channel writeSync:bytes.mutableBytes length:(UInt16)bytes.length], @"Could not send headphone setting");
-            [self finish:requestID result:@{}];
+            UInt16 mtu = [self.channel getMTU]; if (!mtu) mtu = 127;
+            NSUInteger chunks = (bytes.length + mtu - 1) / mtu;
+            if (!chunks) { [self finish:requestID result:@{}]; return; }
+            NSUInteger token = ++self.writeCounter;
+            NSMutableDictionary *write = [@{ @"request": requestID, @"data": bytes, @"remaining": @(chunks) } mutableCopy];
+            self.writes[@(token)] = write;
+            uint8_t *base = bytes.mutableBytes;
+            for (NSUInteger offset = 0; offset < bytes.length; offset += mtu) {
+                UInt16 size = (UInt16)MIN((NSUInteger)mtu, bytes.length - offset);
+                IOReturn status = [self.channel writeAsync:base + offset length:size refcon:(void *)(uintptr_t)token];
+                if (status) {
+                    [self.writes removeObjectForKey:@(token)]; RetainBriefly(bytes);
+                    @throw Failure([NSString stringWithFormat:@"Could not send headphone setting (status %d).", status]);
+                }
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (self.writes[@(token)] != write) return;
+                [self.writes removeObjectForKey:@(token)]; RetainBriefly(bytes);
+                [self fail:requestID message:@"Could not send headphone setting (timed out)."];
+            });
+        } else if ([method isEqualToString:@"adapter"]) { [self finish:requestID result:AdapterState()];
         } else if ([method isEqualToString:@"close"]) { [self close]; [self finish:requestID result:@{}];
         } else if ([method isEqualToString:@"disconnect"]) {
             IOBluetoothDevice *device = [self find:request[@"address"]]; [self close];
             Check([device closeConnection], @"Could not disconnect headphones"); [self finish:requestID result:@{}];
         } else if ([method isEqualToString:@"reconnectAudio"]) {
             IOBluetoothDevice *device = [self find:request[@"address"]];
-            if (!device.isConnected) Check([device openConnection], @"Could not reconnect headphones");
-            [self finish:requestID result:@{}];
+            if (device.isConnected) { [self finish:requestID result:@{}]; return; }
+            NSString *key = Key(device.addressString);
+            NSMutableArray<NSNumber *> *pending = self.reconnects[key];
+            if (pending) { [pending addObject:requestID]; return; }
+            pending = [NSMutableArray arrayWithObject:requestID]; self.reconnects[key] = pending;
+            IOReturn status = [device openConnection:self];
+            if (status) {
+                [self.reconnects removeObjectForKey:key];
+                if (device.isConnected) [self finish:requestID result:@{}];
+                else @throw Failure([NSString stringWithFormat:@"Could not reconnect headphones (status %d).", status]);
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (self.reconnects[key] != pending) return;
+                [self.reconnects removeObjectForKey:key];
+                for (NSNumber *request in pending) {
+                    if (device.isConnected) [self finish:request result:@{}];
+                    else [self fail:request message:@"Could not reconnect headphones (timed out)."];
+                }
+            });
         } else if ([method isEqualToString:@"audioStatus"] || [method isEqualToString:@"selectOutput"] || [method isEqualToString:@"volume"]) {
             IOBluetoothDevice *device = [self find:request[@"address"]];
             [self finish:requestID result:Audio(device.addressString, device.name, [method isEqualToString:@"selectOutput"], [method isEqualToString:@"volume"] ? request[@"value"] : nil)];
@@ -283,15 +404,34 @@ static NSDictionary *Audio(NSString *address, NSString *name, BOOL select, NSNum
     } @catch (NSException *exception) { [self fail:requestID message:exception.reason]; }
 }
 - (void)rfcommChannelOpenComplete:(IOBluetoothRFCOMMChannel *)opened status:(IOReturn)status {
-    if (!self.connectRequest || (self.channel && self.channel != opened)) { [opened setDelegate:nil]; [opened closeChannel]; return; }
+    if (!self.connectRequest || self.channel != opened) { [opened setDelegate:nil]; [opened closeChannel]; return; }
+    if (status) {
+        self.channel = nil;
+        BOOL fatal = status == kIOReturnNotPermitted || status == kIOReturnNotPrivileged || status == kIOReturnUnsupported;
+        if (!fatal && [self scheduleOpenRetry]) { [opened setDelegate:nil]; [opened closeChannel]; return; }
+        NSNumber *requestID = self.connectRequest; self.connectRequest = nil;
+        [self fail:requestID message:[NSString stringWithFormat:@"Could not connect to headphone settings (status %d). Make sure the headphones are on and close the headphone app on your phone.", status]];
+        return;
+    }
     NSNumber *requestID = self.connectRequest; self.connectRequest = nil;
-    if (!status) {
-        self.channel = opened;
-        NSMutableDictionary *metadata = [[self metadata:self.device] mutableCopy];
-        NSString *local = [[IOBluetoothHostController defaultController] addressAsString];
-        if (local) metadata[@"localAddress"] = local;
-        [self finish:requestID result:metadata];
-    } else { self.channel = nil; [self fail:requestID message:[NSString stringWithFormat:@"Could not connect to headphone settings (status %d). Make sure the headphones are on and close the headphone app on your phone.", status]]; }
+    NSMutableDictionary *metadata = [[self metadata:self.device] mutableCopy];
+    NSString *local = [[IOBluetoothHostController defaultController] addressAsString];
+    if (local) metadata[@"localAddress"] = local;
+    [self finish:requestID result:metadata];
+}
+- (void)rfcommChannelWriteComplete:(IOBluetoothRFCOMMChannel *)source refcon:(void *)refcon status:(IOReturn)status {
+    NSNumber *token = @((NSUInteger)(uintptr_t)refcon);
+    NSMutableDictionary *write = self.writes[token];
+    if (!write) return;
+    if (status) {
+        [self.writes removeObjectForKey:token]; RetainBriefly(write[@"data"]);
+        [self fail:write[@"request"] message:[NSString stringWithFormat:@"Could not send headphone setting (status %d).", status]];
+        return;
+    }
+    NSUInteger remaining = [write[@"remaining"] unsignedIntegerValue] - 1;
+    if (remaining) { write[@"remaining"] = @(remaining); return; }
+    [self.writes removeObjectForKey:token];
+    [self finish:write[@"request"] result:@{}];
 }
 - (void)rfcommChannelData:(IOBluetoothRFCOMMChannel *)source data:(void *)pointer length:(size_t)length {
     if (source != self.channel || !length || length > 4096) return;
@@ -301,11 +441,12 @@ static NSDictionary *Audio(NSString *address, NSString *name, BOOL select, NSNum
 }
 - (void)rfcommChannelClosed:(IOBluetoothRFCOMMChannel *)source {
     if (source != self.channel) return;
-    self.channel = nil; Emit(@{ @"event": @"disconnected" });
+    self.channel = nil; [self failWrites:@"Headphone settings are not connected."]; Emit(@{ @"event": @"disconnected" });
 }
 @end
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         BluetoothHelper *helper = [BluetoothHelper new];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -320,6 +461,15 @@ int main(void) {
             }
             free(line); dispatch_async(dispatch_get_main_queue(), ^{ [helper close]; exit(0); });
         });
+        // Push Bluetooth power changes as they happen, so the app never waits for a poll.
+        __block NSDictionary *lastAdapter = AdapterState();
+        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            NSDictionary *adapter = AdapterState();
+            if ([adapter isEqualToDictionary:lastAdapter]) return;
+            lastAdapter = adapter;
+            NSMutableDictionary *event = [adapter mutableCopy]; event[@"event"] = @"adapter";
+            Emit(event);
+        }];
         [[NSRunLoop mainRunLoop] run];
     }
     return 0;

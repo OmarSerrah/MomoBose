@@ -263,3 +263,31 @@ it('replaces the other Bose source from a paired-device list without offering a 
   await waitFor(() => expect(screen.getByRole('button', { name: 'Disconnect iPad' })).toBeTruthy());
   expect(dialog.textContent).toContain('Momo’s iPhonePaired · not connected');
 });
+it.each([false, true])('asks before connecting an unidentified device and passes the answer (confirm=%s)', async answer => {
+  const api = createDemoAPI(); const initial = await api.snapshot();
+  const mystery = { name: 'Mystery Headset', address: '00:00:00:00:00:99', connected: false };
+  api.snapshot = async () => ({ ...initial, connection: 'disconnected', device: mystery, devices: [mystery] });
+  window.momoBose = api; const commands = vi.spyOn(api, 'command').mockResolvedValue({ ok: true });
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(answer);
+  const { default: App } = await import('../src/App'); render(<App/>);
+  await screen.findByRole('heading', { name: 'Mystery Headset' });
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Connect to this computer' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Connect to this computer' }));
+  expect(confirm).toHaveBeenCalledTimes(1);
+  if (answer) await waitFor(() => expect(commands).toHaveBeenLastCalledWith({ type: 'connect', address: mystery.address, confirmedQc45: true }));
+  else expect(commands).not.toHaveBeenCalled();
+  confirm.mockRestore();
+});
+it.each([['off', 'Bluetooth is turned off on this Mac. Turn it on to connect your headphones.'], ['unavailable', 'No Bluetooth adapter was found on this computer.']] as const)('explains when the computer Bluetooth is %s and disables Connect', async (bluetooth, message) => {
+  const api = createDemoAPI(); const initial = await api.snapshot();
+  api.snapshot = async () => ({ ...initial, bluetooth, connection: 'disconnected', audio: { ...initial.audio, available: false, isDefault: false } });
+  window.momoBose = api; const commands = vi.spyOn(api, 'command').mockResolvedValue({ ok: true });
+  const { default: App } = await import('../src/App'); render(<App/>);
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect((screen.getByRole('button', { name: 'Connect to this computer' }) as HTMLButtonElement).disabled).toBe(true);
+  const settings = screen.queryAllByRole('button', { name: /Bluetooth settings/ });
+  if (bluetooth === 'off') {
+    fireEvent.click(settings[settings.length - 1]);
+    expect(commands).toHaveBeenLastCalledWith({ type: 'openSettings', page: 'bluetooth' });
+  }
+});

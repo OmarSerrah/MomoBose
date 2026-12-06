@@ -39,7 +39,7 @@ it('recognizes a renamed Windows QC45 when cached hardware identity arrives on a
   try {
     await controller.start(); await vi.advanceTimersByTimeAsync(500);
     expect(transport.nativeRequests.some(r => r.method === 'connect')).toBe(false);
-    identified = true; await vi.advanceTimersByTimeAsync(7000);
+    identified = true; await vi.advanceTimersByTimeAsync(14000);
     expect(controller.state.connection).toBe('connected');
     expect(productForDevice(controller.state.device).image).toMatch(/bose-qc45-black-cutout\.png$/);
     expect(controller.state.device?.vendorId).toBe(0x009e);
@@ -80,17 +80,19 @@ it.each([false, true])('adopts the current Mac output instead of a saved headset
   } finally { controller.stop(); vi.useRealTimers(); }
 });
 
-it('attaches Bose controls to an existing Bluetooth connection while its audio endpoint is still loading', async () => {
+it('waits for an existing connection to finish loading its audio before attaching Bose controls', async () => {
   vi.useFakeTimers();
   const transport = new FakeTransport(); transport.bluetoothConnected = true; transport.audioReady = false;
   const controller = new Controller(transport, defaultPreferences, () => {}, 'darwin');
   try {
     await controller.start(); await vi.advanceTimersByTimeAsync(2500);
+    // The control channel stays closed while the OS is still setting up A2DP.
+    expect(controller.state.connection).toBe('connecting');
+    expect(transport.nativeRequests.some(r => r.method === 'connect')).toBe(false);
+    transport.audioReady = true; await vi.advanceTimersByTimeAsync(5000);
     expect(controller.state.connection).toBe('connected');
     expect(controller.state.settings.battery).toBe(78);
-    expect(controller.state.audio.available).toBe(false);
     expect(transport.nativeRequests.find(r => r.method === 'connect')?.params.existingOnly).toBe(true);
-    transport.audioReady = true; await vi.advanceTimersByTimeAsync(500);
     expect(controller.state.audio.volume).toBe(42);
     expect(transport.nativeRequests.some(r => ['selectOutput', 'reconnectAudio', 'disconnect', 'volume'].includes(r.method))).toBe(false);
   } finally { controller.stop(); vi.useRealTimers(); }
