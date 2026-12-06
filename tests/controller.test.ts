@@ -76,7 +76,7 @@ it('queues a user setting change behind a delayed background mode read', async (
 });
 it('keeps settings connected when audio is unavailable, and clears controls on transport loss', async () => {
   const transport = new FakeTransport(); transport.audioReady = false;
-  const controller = new Controller(transport, defaultPreferences, () => {});
+  const controller = new Controller(transport, defaultPreferences, () => {}); controller.audioSettleMs = 0;
   try {
     await controller.execute({ type: 'discover' });
     const result = await controller.execute({ type: 'connect', address: '00:00:00:00:00:45', confirmedQc45: true });
@@ -185,5 +185,71 @@ it('re-attaches controls after resume when headphones are still connected, even 
     expect(controller.state.connection).toBe('connected');
     expect(transport.nativeRequests.filter(r => r.method === 'connect').every(r => r.params.existingOnly === true)).toBe(true);
     expect(transport.nativeRequests.filter(r => r.method === 'connect')).toHaveLength(2);
+  } finally { controller.stop(); vi.useRealTimers(); }
+});
+it('blocks connecting while the computer Bluetooth is off, without a misleading timeout', async () => {
+  vi.useFakeTimers(); const transport = new FakeTransport(); transport.adapter = { present: true, poweredOn: false };
+  const controller = new Controller(transport, { ...defaultPreferences, autoReconnect: true, selectedAddress: '00:00:00:00:00:45' }, () => {});
+  try {
+    await controller.start(); await vi.advanceTimersByTimeAsync(40000);
+    expect(controller.state.bluetooth).toBe('off');
+    expect(transport.nativeRequests.some(r => r.method === 'connect')).toBe(false);
+    expect(await connect(controller)).toEqual({ ok: false, error: 'Bluetooth is turned off on this computer. Turn it on, then connect.' });
+    expect(transport.nativeRequests.some(r => r.method === 'connect')).toBe(false);
+    transport.adapter = { present: false, poweredOn: false }; transport.emit('adapter', transport.adapter);
+    expect(controller.state.bluetooth).toBe('unavailable');
+    expect((await connect(controller)).error).toBe('No Bluetooth adapter was found on this computer.');
+  } finally { controller.stop(); vi.useRealTimers(); }
+});
+it('treats a drop caused by turning Bluetooth off as expected, then re-attaches when it is back on', async () => {
+  vi.useFakeTimers(); const transport = new FakeTransport(); transport.bluetoothConnected = true; transport.adapter = { present: true, poweredOn: true };
+  const controller = new Controller(transport, { ...defaultPreferences, autoReconnect: false }, () => {});
+  try {
+    await controller.start(); await vi.advanceTimersByTimeAsync(2500);
+    expect(controller.state.bluetooth).toBe('on'); expect(controller.state.connection).toBe('connected');
+    // The link usually drops just before the power notification arrives.
+    transport.adapter = { present: true, poweredOn: false }; transport.bluetoothConnected = false;
+    transport.emit('disconnected'); await vi.advanceTimersByTimeAsync(0);
+    transport.emit('adapter', transport.adapter);
+    expect(controller.state.bluetooth).toBe('off'); expect(controller.state.connection).toBe('disconnected');
+    expect(controller.state.error).toBeNull();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(transport.nativeRequests.filter(r => r.method === 'connect')).toHaveLength(1);
+    transport.adapter = { present: true, poweredOn: true }; transport.bluetoothConnected = true;
+    transport.emit('adapter', transport.adapter); await vi.advanceTimersByTimeAsync(2500);
+    expect(controller.state.bluetooth).toBe('on'); expect(controller.state.connection).toBe('connected');
+    expect(transport.nativeRequests.filter(r => r.method === 'connect')).toHaveLength(2);
+  } finally { controller.stop(); vi.useRealTimers(); }
+});
+it('keeps working with a helper that cannot report Bluetooth power', async () => {
+  const transport = new FakeTransport(); const controller = new Controller(transport, defaultPreferences, () => {});
+  await controller.start(); expect(controller.state.bluetooth).toBe('unknown');
+  expect(await connect(controller)).toEqual({ ok: true }); controller.stop();
+});
+it('opens the control channel only after the OS publishes the headphone audio, so A2DP setup is not disturbed', async () => {
+  vi.useFakeTimers(); const transport = new FakeTransport(); transport.audioReady = false;
+  const controller = new Controller(transport, defaultPreferences, () => {});
+  try {
+    await controller.execute({ type: 'discover' });
+    const connecting = connect(controller);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(transport.nativeRequests.some(r => r.method === 'connect')).toBe(false);
+    expect(controller.state.connection).toBe('connecting');
+    transport.audioReady = true; await vi.advanceTimersByTimeAsync(5000);
+    expect(await connecting).toEqual({ ok: true });
+    const methods = transport.nativeRequests.map(r => r.method);
+    expect(methods.indexOf('reconnectAudio')).toBeLessThan(methods.indexOf('connect'));
+    expect(methods.lastIndexOf('audioStatus', methods.indexOf('connect'))).toBeGreaterThan(methods.indexOf('reconnectAudio'));
+    expect(controller.state.audio.available).toBe(true);
+  } finally { controller.stop(); vi.useRealTimers(); }
+});
+it('still connects controls when headphone audio never appears', async () => {
+  vi.useFakeTimers(); const transport = new FakeTransport(); transport.audioReady = false;
+  const controller = new Controller(transport, defaultPreferences, () => {});
+  try {
+    await controller.execute({ type: 'discover' });
+    const connecting = connect(controller); await vi.advanceTimersByTimeAsync(8000);
+    expect(await connecting).toEqual({ ok: true }); expect(controller.state.connection).toBe('connected');
+    expect(controller.state.logs.some(l => l.message.includes('not ready yet'))).toBe(true);
   } finally { controller.stop(); vi.useRealTimers(); }
 });

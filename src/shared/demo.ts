@@ -6,7 +6,7 @@ export function createDemoAPI(airPodsProductId?: number, sonyModel?: 'xm4' | 'xm
     platform: 'darwin', version: APP_VERSION, demo: true,
     devices: [{ name: 'Ghost', address: '00:00:00:00:00:45', connected: true, productId: 0x4039 }],
     device: { name: 'Ghost', address: '00:00:00:00:00:45', connected: true, productId: 0x4039 },
-    connection: 'connected', busy: null,
+    connection: 'connected', bluetooth: 'on', busy: null,
     settings: { battery: 78, firmware: '4.0.4', mode: ListeningMode.Quiet, eq: [2, 0, 1], multipoint: true, connectedDevices: [{ address: '02:00:00:00:00:01', name: 'This Mac', isLocalDevice: true }, { address: '02:00:00:00:00:02', name: 'Momo’s iPhone', isLocalDevice: false }], sidetone: 2 },
     audio: { available: true, isDefault: true, name: 'Ghost', volume: 42, volumeWritable: true, muted: false },
     preferences: { ...defaultPreferences }, error: null, notice: null,

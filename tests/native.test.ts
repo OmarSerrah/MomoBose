@@ -47,3 +47,13 @@ it('restarts the helper when it has produced no output for a long time while req
   await quick;
   expect(children[0].killed).toBe(true); expect((await long as Error).message).toBeTruthy();
 });
+it('forwards Bluetooth power changes from the helper and ignores malformed ones', async () => {
+  const { bridge, children } = setup(); const events: unknown[] = [];
+  bridge.on('adapter', event => events.push(event));
+  const ready = bridge.request('adapter'); children[0].reply({ id: 1, result: { present: true, poweredOn: true } });
+  expect(await ready).toEqual({ present: true, poweredOn: true });
+  children[0].reply({ event: 'adapter', present: true, poweredOn: false });
+  children[0].reply({ event: 'adapter', present: true, poweredOn: 'no' });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(events).toEqual([{ present: true, poweredOn: false }]);
+});

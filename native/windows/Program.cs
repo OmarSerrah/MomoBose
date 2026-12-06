@@ -83,6 +83,7 @@ internal static class Program
     {
         StartWorker("audio", audioQueue, sta: true);
         StartWorker("write", writeQueue, sta: false);
+        Radio.Watch(state => Emit(new { @event = "adapter", state.present, state.poweredOn }));
         string? line;
         while ((line = Console.ReadLine()) != null)
         {
@@ -99,6 +100,7 @@ internal static class Program
                 {
                     case "write": writeQueue.Add(() => Respond(requestId, () => Write(request))); break;
                     case "close": Respond(requestId, () => { Close(); return new { }; }); break;
+                    case "adapter": Respond(requestId, () => Radio.Read()); break;
                     case "connect": RunSta(() => Respond(requestId, () => Connect(request))); break;
                     case "list": case "disconnect": case "reconnectAudio": case "audioStatus": case "selectOutput": case "volume":
                         audioQueue.Add(() => Respond(requestId, () => Audio(method, request))); break;
@@ -269,6 +271,53 @@ internal static class Program
     }
 }
 
+
+// The computer's Bluetooth radio. Win32 only, so this file still builds for plain net8.0.
+internal static class Radio
+{
+    public record State(bool present, bool poweredOn);
+    public static State Read()
+    {
+        var search = new FindParams { size = Marshal.SizeOf<FindParams>() };
+        var find = BluetoothFindFirstRadio(ref search, out var radio);
+        if (find == IntPtr.Zero)
+        {
+            // Some Windows versions hide the radio entirely while Bluetooth is switched off.
+            // With paired devices on record, "off" is the useful answer, not "no adapter".
+            bool paired; try { paired = Paired.List().Count > 0; } catch { paired = false; }
+            return new(paired, false);
+        }
+        try
+        {
+            if (BluetoothIsConnectable(radio)) return new(true, true);
+            // Not connectable can also mean "Allow Bluetooth devices to connect to this computer"
+            // is unchecked while the radio is on. A live link proves the radio is on.
+            bool linked; try { linked = Paired.List().Any(d => d.connected); } catch { linked = false; }
+            return new(true, linked);
+        }
+        finally { CloseHandle(radio); BluetoothFindRadioClose(find); }
+    }
+    // Pushes a change as soon as it is seen, so the app never waits for its own poll.
+    public static void Watch(Action<State> changed)
+    {
+        var thread = new Thread(() =>
+        {
+            State? last = null;
+            while (true)
+            {
+                try { var now = Read(); if (last != null && now != last) changed(now); last = now; }
+                catch (Exception error) { Console.Error.WriteLine($"Bluetooth radio check: {error.Message}"); }
+                Thread.Sleep(1000);
+            }
+        }) { IsBackground = true, Name = "radio" };
+        thread.Start();
+    }
+    [StructLayout(LayoutKind.Sequential)] struct FindParams { public int size; }
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstRadio(ref FindParams search, out IntPtr radio);
+    [DllImport("bthprops.cpl")] [return: MarshalAs(UnmanagedType.Bool)] static extern bool BluetoothFindRadioClose(IntPtr find);
+    [DllImport("bthprops.cpl")] [return: MarshalAs(UnmanagedType.Bool)] static extern bool BluetoothIsConnectable(IntPtr radio);
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool CloseHandle(IntPtr handle);
+}
 
 internal sealed class BluetoothEndpoint(string address, uint channel, Guid? service = null) : EndPoint
 {

@@ -43,7 +43,7 @@ export class Controller extends EventEmitter {
   constructor(private native: Transport, preferences: Preferences, private save: (preferences: Preferences) => void, platform = process.platform, private airPods: Pick<AirPodsMonitor, 'read'> = new AirPodsMonitor(platform)) {
     super();
     this.state = {
-      platform, version: APP_VERSION, demo: false, devices: [], device: null, connection: 'disconnected', busy: null,
+      platform, version: APP_VERSION, demo: false, devices: [], device: null, connection: 'disconnected', bluetooth: 'unknown', busy: null,
       settings: emptySettings(), audio: emptyAudio(), preferences: { ...defaultPreferences, ...preferences },
       error: null, notice: null, logs: [], lastUpdated: null,
     };
@@ -64,7 +64,13 @@ export class Controller extends EventEmitter {
       this.state.connection = 'disconnected'; this.state.settings = emptySettings();
       if (hadConnection && !this.intentionalDisconnect && !this.stopped) {
         this.passiveAttempted = null;
-        this.state.error = error.message; this.controlError = error.message; this.log(error.message, 'error'); this.scheduleRetry();
+        // Turning off the computer's Bluetooth drops the link: that is expected, not an error.
+        if (!this.radioReady) this.log('Headphone controls disconnected because Bluetooth is off.');
+        else {
+          this.state.error = error.message; this.controlError = error.message; this.log(error.message, 'error'); this.scheduleRetry();
+          // The link can drop just before the power-off notification arrives. Re-check the radio.
+          void this.syncAdapter();
+        }
       }
       this.publish();
     });
@@ -74,6 +80,36 @@ export class Controller extends EventEmitter {
       this.state.settings = { ...this.state.settings, ...settings }; this.state.lastUpdated = new Date().toISOString(); this.publish();
     });
     native.on('diagnostic', (message: string) => this.log(message, 'error'));
+    native.on('adapter', (info: unknown) => this.setAdapter(info));
+  }
+  // False only when the radio is known to be off or missing; an unknown state never blocks.
+  private get radioReady() { return this.state.bluetooth !== 'off' && this.state.bluetooth !== 'unavailable'; }
+  private radioError() { return this.state.bluetooth === 'unavailable' ? 'No Bluetooth adapter was found on this computer.' : 'Bluetooth is turned off on this computer. Turn it on, then connect.'; }
+  private async syncAdapter() {
+    if (this.stopped) return;
+    try { this.setAdapter(await this.native.request('adapter')); }
+    catch { /* An older or unavailable helper leaves the state as it is. */ }
+  }
+  private setAdapter(info: unknown) {
+    if (this.stopped || !info || typeof info !== 'object' || typeof (info as { poweredOn?: unknown }).poweredOn !== 'boolean') return;
+    const { present, poweredOn } = info as { present?: boolean; poweredOn: boolean };
+    const next = present === false ? 'unavailable' : poweredOn ? 'on' : 'off';
+    const previous = this.state.bluetooth;
+    if (next === previous) return;
+    this.state.bluetooth = next;
+    if (next !== 'on') {
+      this.cancelRetry();
+      // A drop caused by the radio turning off is not a headphone error.
+      if (this.state.error && this.state.error === this.controlError) { this.state.error = null; this.controlError = null; }
+      this.state.devices = this.state.devices.map(device => ({ ...device, connected: false }));
+      this.log(next === 'off' ? 'Bluetooth was turned off on this computer.' : 'No Bluetooth adapter is available on this computer.');
+    } else if (previous !== 'unknown') {
+      // Back on: adopt existing links again and resume reconnecting.
+      this.log('Bluetooth was turned on.');
+      this.passiveAttempted = null; this.resetRetries(); this.scheduleRetry();
+      this.syncDevices(); this.syncAudio();
+    }
+    this.publish();
   }
   snapshot(): AppState { return structuredClone(this.state); }
   private publish() { this.emit('state', this.snapshot()); }
@@ -124,6 +160,8 @@ export class Controller extends EventEmitter {
     void task.finally(() => { if (this.sourceSync === task) this.sourceSync = null; });
   }
   private syncDevices() {
+    // Cheap fallback in case a power-change notification was missed.
+    void this.syncAdapter();
     if (this.stopped || !this.idle || this.deviceSync) return;
     const generation = this.audioGeneration;
     const task = (async () => {
@@ -185,7 +223,7 @@ export class Controller extends EventEmitter {
   }
   private maybeAttachControls() {
     const device = this.state.device;
-    if (this.stopped || !this.idle || this.intentionalDisconnect || this.state.connection !== 'disconnected' || !device || !['bose', 'sony'].includes(modelForDevice(device).family) || !this.state.devices.some(d => d.address === device.address && d.connected) || this.passiveAttempted === device.address) return;
+    if (this.stopped || !this.idle || !this.radioReady || this.intentionalDisconnect || this.state.connection !== 'disconnected' || !device || !['bose', 'sony'].includes(modelForDevice(device).family) || !this.state.devices.some(d => d.address === device.address && d.connected) || this.passiveAttempted === device.address) return;
     this.passiveAttempted = device.address;
     // Adopt an existing OS link even when reconnecting disconnected headphones
     // is disabled. This path may open only the control channel, never baseband
@@ -336,6 +374,7 @@ export class Controller extends EventEmitter {
     } finally { this.state.busy = null; this.publish(); }
   }
   private async discover() {
+    await this.syncAdapter();
     const devices = await this.native.request('list') as Headset[];
     if (!Array.isArray(devices)) throw new Error('Could not read paired Bluetooth devices.');
     this.state.devices = devices.filter(d => d && typeof d.name === 'string' && typeof d.address === 'string')
@@ -365,6 +404,7 @@ export class Controller extends EventEmitter {
     if (!/^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(address)) throw new Error('Select a valid paired headset.');
     const selected = this.state.devices.find(d => d.address === address);
     if (!selected) throw new Error('Headphones are no longer in the paired device list. Refresh the list.');
+    if (!this.radioReady) throw new Error(this.radioError());
     const family = modelForDevice(selected).family;
     if (family === 'unknown' && selected.productId) throw new Error('Choose a supported AirPods, Bose QC45, Sony WH-1000XM4, or WH-1000XM5.');
     if (family === 'unknown' && !selected.productId && !confirmedQc45) throw new Error('Confirm that the selected headphones are your QC45.');
@@ -393,10 +433,14 @@ export class Controller extends EventEmitter {
       this.log('AirPods connected.');
       return;
     }
-    if (this.state.platform === 'win32' && !existingOnly) {
+    // Bring the Bluetooth link up through the OS first, so it sets up the audio profiles.
+    if (!existingOnly) {
       try { await this.native.request('reconnectAudio', { address, name: selected.name }); }
       catch (e) { this.log(`Audio reconnect: ${(e as Error).message}`); }
     }
+    // Opening the control channel while the OS is still negotiating A2DP makes the QC45
+    // ignore the audio setup: the link stays up with no sound output. Let audio settle first.
+    await this.waitForAudio(address, selected.name);
     if (this.headset === this.sony) await this.sony.connect(address, confirmedQc45, existingOnly, modelForDevice(selected).id);
     else await this.bose.connect(address, confirmedQc45, existingOnly);
     this.state.connection = 'connected'; this.state.device.connected = true;
@@ -409,6 +453,18 @@ export class Controller extends EventEmitter {
     this.log(`${family === 'sony' ? modelForDevice(selected).shortName : 'QC45'} settings connected.`);
     if (!this.state.audio.available) this.state.notice = 'Settings are connected. Audio is not ready yet; check Sound settings or wait a moment and refresh.';
     else if (!this.state.audio.isDefault) this.state.notice = 'Headphones are connected. Choose them as the output in Sound settings.';
+  }
+  /** How long a fresh link may take to publish its audio output before controls attach anyway. */
+  audioSettleMs = 6000;
+  private async waitForAudio(address: string, name: string) {
+    const deadline = Date.now() + this.audioSettleMs;
+    for (;;) {
+      const audio = await this.native.request('audioStatus', { address, name }).catch(() => null);
+      if (this.stopped) throw new Error('MomoBose is closing.');
+      if (audio?.available) { this.state.audio = audio; return; }
+      if (Date.now() >= deadline) { this.log('Headphone audio is not ready yet; connecting controls anyway.'); return; }
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
   }
   private async refresh(generation?: number) {
     if (modelForDevice(this.state.device).family === 'airpods' && this.state.device) {
@@ -452,6 +508,8 @@ export class Controller extends EventEmitter {
     this.retryTimer = setTimeout(async () => {
       this.retryTimer = undefined;
       if (this.state.busy || this.queue.length || this.draining) { if (!slow) this.retries--; this.scheduleRetry(); return; }
+      // Bluetooth is off: wait for it to come back on, which restarts retries.
+      if (!this.radioReady) { if (!slow) this.retries--; return; }
       const address = this.state.preferences.selectedAddress;
       if (!address) return;
       // Never auto-confirm an unidentified device: only identified models retry.

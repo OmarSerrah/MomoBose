@@ -32,6 +32,17 @@ static void RetainBriefly(id object) {
     if (!object) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ (void)object; });
 }
+// The computer's Bluetooth radio. blueutil's power getter is the most reliable reading;
+// it is weak-linked, so the public powerState property is used if it is ever removed.
+extern int IOBluetoothPreferenceGetControllerPowerState(void) __attribute__((weak_import));
+static NSDictionary *AdapterState(void) {
+    IOBluetoothHostController *controller = [IOBluetoothHostController defaultController];
+    if (!controller) return @{ @"present": @NO, @"poweredOn": @NO };
+    BOOL on = IOBluetoothPreferenceGetControllerPowerState != NULL
+        ? IOBluetoothPreferenceGetControllerPowerState() != 0
+        : controller.powerState == kBluetoothHCIPowerStateON;
+    return @{ @"present": @YES, @"poweredOn": @(on) };
+}
 static BOOL IsBusyStatus(IOReturn status) {
     return status == kIOReturnBusy || status == kIOReturnExclusiveAccess || status == kIOReturnNotReady || status == kIOReturnNoResources;
 }
@@ -359,6 +370,7 @@ static NSDictionary *Audio(NSString *address, NSString *name, BOOL select, NSNum
                 [self.writes removeObjectForKey:@(token)]; RetainBriefly(bytes);
                 [self fail:requestID message:@"Could not send headphone setting (timed out)."];
             });
+        } else if ([method isEqualToString:@"adapter"]) { [self finish:requestID result:AdapterState()];
         } else if ([method isEqualToString:@"close"]) { [self close]; [self finish:requestID result:@{}];
         } else if ([method isEqualToString:@"disconnect"]) {
             IOBluetoothDevice *device = [self find:request[@"address"]]; [self close];
@@ -449,6 +461,15 @@ int main(void) {
             }
             free(line); dispatch_async(dispatch_get_main_queue(), ^{ [helper close]; exit(0); });
         });
+        // Push Bluetooth power changes as they happen, so the app never waits for a poll.
+        __block NSDictionary *lastAdapter = AdapterState();
+        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            NSDictionary *adapter = AdapterState();
+            if ([adapter isEqualToDictionary:lastAdapter]) return;
+            lastAdapter = adapter;
+            NSMutableDictionary *event = [adapter mutableCopy]; event[@"event"] = @"adapter";
+            Emit(event);
+        }];
         [[NSRunLoop mainRunLoop] run];
     }
     return 0;

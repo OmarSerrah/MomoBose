@@ -25,6 +25,7 @@ export class NativeBridge extends EventEmitter {
         if (message.event) {
           if (message.event === 'data' && typeof message.hex === 'string' && /^[a-f0-9]*$/i.test(message.hex)) this.emit('data', message.hex);
           if (message.event === 'disconnected') this.emit('disconnected');
+          if (message.event === 'adapter' && typeof message.poweredOn === 'boolean') this.emit('adapter', { present: message.present !== false, poweredOn: message.poweredOn });
           return;
         }
         // Any reply, even a late one for a timed-out request, proves the helper is alive.

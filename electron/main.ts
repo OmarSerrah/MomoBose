@@ -142,9 +142,9 @@ function contextMenu() {
   const family = modelForDevice(current.device).family;
   return Menu.buildFromTemplate([
     { label: `MomoBose · ${current.device?.name ?? 'QuietComfort 45'}`, enabled: false },
-    { label: connected ? `Battery ${current.settings.battery ?? '—'}% · ${current.audio.isDefault ? 'Audio ready' : 'Check audio output'}` : current.audio.available ? 'Audio connected · controls offline' : 'Not connected', enabled: false },
+    { label: connected ? `Battery ${current.settings.battery ?? '—'}% · ${current.audio.isDefault ? 'Audio ready' : 'Check audio output'}` : current.bluetooth === 'off' ? 'Bluetooth is off' : current.bluetooth === 'unavailable' ? 'No Bluetooth adapter' : current.audio.available ? 'Audio connected · controls offline' : 'Not connected', enabled: false },
     { type: 'separator' },
-    { label: connected ? 'Disconnect' : 'Connect to this computer', enabled: !current.busy && Boolean(current.device), click: () => { void command(connected ? { type: 'disconnect' } : { type: 'connect', address: current.device!.address, confirmedQc45: family !== 'unknown' }); } },
+    { label: connected ? 'Disconnect' : 'Connect to this computer', enabled: !current.busy && Boolean(current.device) && (connected || !['off', 'unavailable'].includes(current.bluetooth)), click: () => { void command(connected ? { type: 'disconnect' } : { type: 'connect', address: current.device!.address, confirmedQc45: family !== 'unknown' }); } },
     ...(['bose', 'sony'].includes(family) ? [{ label: family === 'sony' ? 'Noise cancelling' : 'Quiet', type: 'radio' as const, checked: current.settings.mode === ListeningMode.Quiet, enabled: enabled && current.settings.mode !== null, click: () => { void command({ type: 'mode', value: ListeningMode.Quiet }); } },
     { label: family === 'sony' ? 'Ambient sound' : 'Aware', type: 'radio' as const, checked: current.settings.mode === ListeningMode.Aware, enabled: enabled && current.settings.mode !== null, click: () => { void command({ type: 'mode', value: ListeningMode.Aware }); } },
     ...(family === 'sony' ? [{ label: 'Noise control off', type: 'radio' as const, checked: current.settings.mode === ListeningMode.Off, enabled: enabled && current.settings.mode !== null, click: () => { void command({ type: 'mode', value: ListeningMode.Off }); } }] : []),
@@ -191,7 +191,7 @@ function update(state: AppState) {
     if (!window.webContents.isDestroyed()) window.webContents.send('momobose:state', state);
   }
   if (!tray || tray.isDestroyed()) return;
-  tray.setToolTip(`MomoBose · ${state.device?.name ?? 'QC45'} · ${state.connection}${state.settings.battery !== null ? ` · ${state.settings.battery}%` : ''}`);
+  tray.setToolTip(`MomoBose · ${state.device?.name ?? 'QC45'} · ${state.bluetooth === 'off' ? 'Bluetooth off' : state.connection}${state.settings.battery !== null ? ` · ${state.settings.battery}%` : ''}`);
   if (process.platform === 'darwin') tray.setTitle(state.preferences.showBatteryInTray && state.settings.battery !== null ? `${state.settings.battery}%` : '');
 }
 app.on('second-instance', showMain);

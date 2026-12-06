@@ -49,6 +49,8 @@ export interface HeadsetSettings {
   connectedDevices?: { address: string; name: string | null; isLocalDevice: boolean }[] | null;
   sidetone: number | null;
 }
+// The computer's own Bluetooth radio: 'unavailable' means no adapter, 'unknown' means not yet read.
+export type BluetoothPower = 'on' | 'off' | 'unavailable' | 'unknown';
 export interface LogEntry { time: string; message: string; level: 'info' | 'error' }
 export interface AppState {
   platform: string;
@@ -57,6 +59,7 @@ export interface AppState {
   devices: Headset[];
   device: Headset | null;
   connection: 'disconnected' | 'connecting' | 'connected';
+  bluetooth: BluetoothPower;
   busy: string | null;
   settings: HeadsetSettings;
   audio: AudioStatus;

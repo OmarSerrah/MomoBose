@@ -278,3 +278,16 @@ it.each([false, true])('asks before connecting an unidentified device and passes
   else expect(commands).not.toHaveBeenCalled();
   confirm.mockRestore();
 });
+it.each([['off', 'Bluetooth is turned off on this Mac. Turn it on to connect your headphones.'], ['unavailable', 'No Bluetooth adapter was found on this computer.']] as const)('explains when the computer Bluetooth is %s and disables Connect', async (bluetooth, message) => {
+  const api = createDemoAPI(); const initial = await api.snapshot();
+  api.snapshot = async () => ({ ...initial, bluetooth, connection: 'disconnected', audio: { ...initial.audio, available: false, isDefault: false } });
+  window.momoBose = api; const commands = vi.spyOn(api, 'command').mockResolvedValue({ ok: true });
+  const { default: App } = await import('../src/App'); render(<App/>);
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect((screen.getByRole('button', { name: 'Connect to this computer' }) as HTMLButtonElement).disabled).toBe(true);
+  const settings = screen.queryAllByRole('button', { name: /Bluetooth settings/ });
+  if (bluetooth === 'off') {
+    fireEvent.click(settings[settings.length - 1]);
+    expect(commands).toHaveBeenLastCalledWith({ type: 'openSettings', page: 'bluetooth' });
+  }
+});

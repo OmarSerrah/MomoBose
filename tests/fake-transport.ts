@@ -19,6 +19,8 @@ export class FakeTransport extends EventEmitter {
   productId = 0x4039;
   audioReady = true;
   bluetoothConnected = false;
+  // The computer's radio; undefined answers like a helper without the method.
+  adapter?: { present: boolean; poweredOn: boolean };
   volume = 42;
   volumeWritable = true;
   ignoreVolume = false;
@@ -34,6 +36,7 @@ export class FakeTransport extends EventEmitter {
   async request(method: string, params: Record<string, any> = {}): Promise<any> {
     this.nativeRequests.push({ method, params });
     if (method === 'volume' && !this.ignoreVolume) { this.volume = params.value; this.muted = false; }
+    if (method === 'adapter') return this.adapter ?? {};
     if (method === 'list') return [{ address: '00:00:00:00:00:45', name: 'Ghost', productId: this.productId, connected: this.bluetoothConnected }];
     if (method === 'connect') return { productId: this.productId };
     if (['volume', 'audioStatus', 'selectOutput'].includes(method)) return { available: this.audioReady, isDefault: this.audioReady, name: this.audioReady ? 'Ghost' : null, volume: this.audioReady ? this.volume : null, volumeWritable: this.audioReady && this.volumeWritable, muted: this.audioReady ? this.muted : null };
