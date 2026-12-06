@@ -4,7 +4,7 @@ import { ListeningMode, type AppState, type Command, type DesktopAPI, type Heads
 import { createDemoAPI } from './shared/demo';
 import { supportedDevice } from './shared/models';
 import { productForDevice } from './shared/products';
-import { SonyAmbient, SonyEqualizer, SonyFeatures } from './SonyControls';
+import { SonyAmbient, SonyEqualizer, SonyFeatures, useResetOnChange } from './SonyControls';
 import { UpdateStatus, useUpdates } from './UpdateStatus';
 import './style.css';
 
@@ -139,7 +139,7 @@ function VolumeControl({ value, writable, available, muted, busy, onApply }: { v
 }
 function EqControl({ values, disabled, onApply }: { values: [number, number, number] | null; disabled: boolean; onApply: (values: [number, number, number]) => Promise<void> }) {
   const [draft, setDraft] = useState<[number, number, number]>(values ?? [0, 0, 0]);
-  useEffect(() => { setDraft(values ?? [0, 0, 0]); }, [values?.join(',')]);
+  useResetOnChange(String(values?.join(',')), () => setDraft(values ?? [0, 0, 0]));
   const changed = values !== null && draft.some((v, i) => v !== values[i]);
   return <section className="control-card eq-section" aria-label="Equalizer">
     <div className="section-label"><h3>Equalizer</h3><button className="text-button" disabled={disabled || !values || draft.every(v => v === 0)} onClick={() => setDraft([0, 0, 0])}>Reset to flat</button></div>

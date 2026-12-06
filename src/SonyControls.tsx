@@ -1,10 +1,17 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { ListeningMode, type Command, type SonySettings, type SonySwitch } from './shared/types';
+
+// Reset a local draft only when the headphones report a different value. Re-applying the
+// same value after mount can land after the user's first edit and silently discard it.
+export function useResetOnChange(key: string, reset: () => void) {
+  const last = useRef(key);
+  useEffect(() => { if (last.current === key) return; last.current = key; reset(); }, [key]);
+}
 
 export function SonyEqualizer({ settings, disabled, onCommand }: { settings?: SonySettings; disabled: boolean; onCommand: (command: Command) => Promise<void> }) {
   const equalizer = settings?.equalizer;
   const [draft, setDraft] = useState(equalizer?.values ?? [0, 0, 0, 0, 0, 0]);
-  useEffect(() => { setDraft(equalizer?.values ?? [0, 0, 0, 0, 0, 0]); }, [equalizer?.values.join(',')]);
+  useResetOnChange(String(equalizer?.values.join(',')), () => setDraft(equalizer?.values ?? [0, 0, 0, 0, 0, 0]));
   const manual = equalizer?.presets.some(preset => preset.id === 0xa0);
   const changed = equalizer && draft.some((value, index) => value !== equalizer.values[index]);
   return <section className="control-card sony-eq" aria-label="Sony equalizer">
@@ -24,7 +31,7 @@ export function SonyEqualizer({ settings, disabled, onCommand }: { settings?: So
 export function SonyAmbient({ settings, mode, disabled, onCommand }: { settings?: SonySettings; mode: number | null; disabled: boolean; onCommand: (command: Command) => Promise<void> }) {
   const [level, setLevel] = useState(settings?.ambientLevel || 20);
   const [voice, setVoice] = useState(settings?.focusOnVoice ?? false);
-  useEffect(() => { setLevel(settings?.ambientLevel || 20); setVoice(settings?.focusOnVoice ?? false); }, [settings?.ambientLevel, settings?.focusOnVoice]);
+  useResetOnChange(`${settings?.ambientLevel}:${settings?.focusOnVoice}`, () => { setLevel(settings?.ambientLevel || 20); setVoice(settings?.focusOnVoice ?? false); });
   const unavailable = disabled || mode !== ListeningMode.Aware || settings?.ambientLevel == null || settings?.focusOnVoice == null;
   const changed = level !== settings?.ambientLevel || voice !== settings?.focusOnVoice;
   return <div className="sony-ambient">
