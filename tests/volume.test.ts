@@ -9,10 +9,10 @@ it('reads the matched headphone endpoint and broadcasts physical volume changes 
     await controller.start(); await vi.advanceTimersByTimeAsync(0);
     expect(controller.state.audio.volume).toBe(42);
     const desktop = vi.fn(), widget = vi.fn(); controller.on('state', desktop); controller.on('state', widget);
-    transport.volume = 67; await vi.advanceTimersByTimeAsync(500);
+    transport.volume = 67; await vi.advanceTimersByTimeAsync(2000);
     expect(controller.state.audio.volume).toBe(67); expect(controller.state.busy).toBeNull();
     expect(desktop.mock.calls.at(-1)![0].audio.volume).toBe(67); expect(widget).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(500); expect(widget).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000); expect(widget).toHaveBeenCalledTimes(1);
     expect(transport.writes).toHaveLength(0); expect(transport.nativeRequests.some(r => r.method === 'volume')).toBe(false);
     controller.stop(); const count = transport.nativeRequests.length; await vi.advanceTimersByTimeAsync(2000);
     expect(transport.nativeRequests).toHaveLength(count);
@@ -38,7 +38,7 @@ it('shows actual endpoint volume when a write is ignored and refuses unavailable
     transport.ignoreVolume = true;
     const changing = controller.execute({ type: 'volume', value: 12 }); await vi.advanceTimersByTimeAsync(600);
     expect((await changing).ok).toBe(false); expect(controller.state.audio.volume).toBe(42);
-    transport.audioReady = false; await vi.advanceTimersByTimeAsync(500);
+    transport.audioReady = false; await vi.advanceTimersByTimeAsync(2000);
     expect(controller.state.audio.volume).toBeNull(); expect(controller.state.audio.volumeWritable).toBe(false);
     const count = transport.nativeRequests.filter(r => r.method === 'volume').length;
     expect((await controller.execute({ type: 'volume', value: 20 })).ok).toBe(false);

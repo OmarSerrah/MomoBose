@@ -3,7 +3,7 @@ import { FrameDecoder, packet, parseEq, parseMultipoint, buildMultipoint, parseM
 import { FakeTransport, modeProfile } from './fake-transport';
 const opened: Qc45[] = [];
 afterEach(async () => { for (const device of opened.splice(0)) await device.close(); });
-async function setup(configure?: (transport: FakeTransport) => void) { const transport = new FakeTransport(); configure?.(transport); const device = new Qc45(transport, 1200); opened.push(device); await device.connect('00:00:00:00:00:45', true); return { transport, device }; }
+async function setup(configure?: (transport: FakeTransport) => void, timeout = 1200) { const transport = new FakeTransport(); configure?.(transport); const device = new Qc45(transport, timeout); opened.push(device); await device.connect('00:00:00:00:00:45', true); return { transport, device }; }
 describe('BMAP framing and QC45 payloads', () => {
   it('identifies mode profiles using prompt identity and CNC rather than slot or translated name', () => {
     const profiles = [modeProfile(1, 1, 0, 'Silenzioso'), modeProfile(0, 2, 10, 'Suoni esterni'), modeProfile(2, 1, 0, 'Office', true)].map(parseModeProfile);
@@ -162,10 +162,63 @@ describe('real command sequences through a simulated transport', () => {
     const device = new Qc45(transport); opened.push(device);
     await expect(device.connect('00:00:00:00:00:45', true)).rejects.toThrow('QuietComfort 45 only'); expect(transport.writes).toHaveLength(0);
   });
-  it('invalidates a timed-out connection so late responses cannot satisfy a later command', async () => {
-    const { transport, device } = await setup(); transport.silence = true;
+  it('retries a missed reply once and succeeds without dropping the connection', async () => {
+    const { transport, device } = await setup(undefined, 100); const lost = vi.fn(); device.on('lost', lost);
+    transport.dropNext = 1; const count = transport.writes.length;
+    expect((await device.exchange(2, 2, 1)).payload[0]).toBe(78);
+    expect(transport.writes.slice(count).map(w => w.toString('hex'))).toEqual(['02020100', '02020100']); expect(lost).not.toHaveBeenCalled();
+  });
+  it('discards the duplicate reply of a retried request so it cannot satisfy the next same-key request', async () => {
+    const { transport, device } = await setup(undefined, 100);
+    transport.dropNext = 1; await device.exchange(2, 2, 1);
+    // The headset answers the first attempt late; the next request for the same block/fn must wait for its own reply.
+    transport.fields.set('2.2', Buffer.from([55])); transport.emit('data', packet(2, 2, 3, [78]).toString('hex'));
+    expect((await device.exchange(2, 2, 1)).payload[0]).toBe(55);
+  });
+  it('invalidates after the retry also times out, so late responses cannot satisfy a later command', async () => {
+    const { transport, device } = await setup(undefined, 60); transport.silence = true; const count = transport.writes.length;
     await expect(device.exchange(1, 10, 1)).rejects.toThrow('did not respond');
+    expect(transport.writes.length - count).toBe(2);
     transport.emit('data', packet(1, 10, 3, [7]).toString('hex'));
     await expect(device.exchange(1, 10, 1)).rejects.toThrow('Connect your QC45');
+  });
+  it('drops a late reply to a timed-out optional request instead of giving it to the next request', async () => {
+    const { transport, device } = await setup(undefined, 100);
+    transport.silence = true;
+    await expect(device.readConnectedDevices()).rejects.toThrow('did not respond');
+    transport.silence = false; transport.fields.set('4.4', Buffer.from([0])); // empty list with a different answer than the stale one
+    const late = packet(4, 4, 3, [1, 1, 2, 3, 4, 5, 6]).toString('hex');
+    const next = device.readConnectedDevices(); transport.emit('data', late);
+    expect(await next).toEqual([]);
+  });
+  it('polls for a slow listening-mode change and accepts a pushed mode notification', async () => {
+    const { transport, device } = await setup();
+    transport.ignoreChanges = true;
+    transport.beforeReply = r => { if (r[0] === 31 && r[1] === 3 && r[2] === 5) setTimeout(() => transport.fields.set('31.3', Buffer.from([1])), 400); };
+    await device.mode(1); expect(device.latestMode).toBe(1);
+    transport.fields.set('31.3', Buffer.from([0])); await device.readMode();
+    transport.beforeReply = r => { if (r[0] === 31 && r[1] === 3 && r[2] === 5) setTimeout(() => transport.emit('data', packet(31, 3, 3, [1]).toString('hex')), 100); };
+    await device.mode(1); expect(device.latestMode).toBe(1);
+  });
+  it('retries EQ and self-voice read-back before reporting failure', async () => {
+    const { transport, device } = await setup(); transport.ignoreChanges = true;
+    setTimeout(() => { transport.fields.set('1.11', Buffer.from([1, 3])); }, 100);
+    await device.sidetone(3);
+    await expect(device.sidetone(0)).rejects.toThrow('did not change');
+    const eq = Buffer.from(transport.fields.get('1.7')!); [0, 1, 2].forEach(i => { eq[i * 4 + 2] = 3; });
+    setTimeout(() => transport.fields.set('1.7', eq), 100);
+    await device.eq([3, 3, 3]);
+  });
+  it('resynchronizes after garbage bytes and drops a stale partial frame', () => {
+    const decoder = new FrameDecoder(); const good = packet(2, 2, 3, [78]);
+    expect(decoder.push(Buffer.concat([Buffer.from([0xff, 0x90, 0xa5]), good, Buffer.from([0xfa]), packet(1, 10, 3, [7])]))).toEqual([
+      { block: 2, fn: 2, op: 3, payload: Buffer.from([78]) }, { block: 1, fn: 10, op: 3, payload: Buffer.from([7]) }]);
+    // A header claiming an invalid op must not swallow the frame that follows.
+    expect(decoder.push(Buffer.concat([Buffer.from([0x01, 0xf0, 0xff]), good])).map(f => f.block)).toEqual([2]);
+    vi.useFakeTimers();
+    try {
+      expect(decoder.push(good.subarray(0, 4))).toEqual([]); vi.advanceTimersByTime(1500);
+      expect(decoder.push(packet(1, 10, 3, [7])).map(f => f.fn)).toEqual([10]);
+    } finally { vi.useRealTimers(); }
   });
 });

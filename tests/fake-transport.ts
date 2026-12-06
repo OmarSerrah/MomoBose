@@ -14,6 +14,8 @@ export class FakeTransport extends EventEmitter {
   rejectWrites = false;
   ignoreChanges = false;
   silence = false;
+  dropNext = 0;
+  duplicateReplies = false;
   productId = 0x4039;
   audioReady = true;
   bluetoothConnected = false;
@@ -39,6 +41,7 @@ export class FakeTransport extends EventEmitter {
     const request = Buffer.from(params.hex, 'hex'); this.writes.push(request);
     this.beforeReply?.(request);
     if (this.silence) return {};
+    if (this.dropNext > 0) { this.dropNext--; return {}; }
     const [block, fn, op] = request, key = `${block}.${fn}`;
     const payload = request.subarray(4);
     if (key === '31.1' && op === 5) {
@@ -75,7 +78,7 @@ export class FakeTransport extends EventEmitter {
     }
     // Fragment responses, with an unrelated unsolicited frame first.
     const data = Buffer.concat([packet(2, 9, 3, [1]), response]);
-    const reply = () => { this.emit('data', data.subarray(0, 3).toString('hex')); this.emit('data', data.subarray(3).toString('hex')); };
+    const reply = () => { for (let i = 0; i < (this.duplicateReplies ? 2 : 1); i++) { this.emit('data', data.subarray(0, 3).toString('hex')); this.emit('data', data.subarray(3).toString('hex')); } };
     if (this.replyDelayMs) setTimeout(reply, this.replyDelayMs); else queueMicrotask(reply);
     return {};
   }

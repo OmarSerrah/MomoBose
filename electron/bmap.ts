@@ -14,19 +14,31 @@ export const packet = (block: number, fn: number, op: number, payload: number[] 
 };
 export class FrameDecoder {
   private buffer = Buffer.alloc(0);
+  private partialSince = 0;
+  constructor(private partialTimeoutMs = 1000) {}
+  // Block numbers are small in practice and op is 0-7. Anything else is garbage
+  // or a misaligned byte, so a header must pass before its length byte is trusted.
+  private validHeader(): boolean { return this.buffer[0] <= 0x7f && (this.buffer[2] & 15) <= 7; }
   push(chunk: Buffer): Frame[] {
+    const now = Date.now();
+    // A frame that has been incomplete for too long will never be finished by a later chunk.
+    if (this.buffer.length && this.partialSince && now - this.partialSince > this.partialTimeoutMs) this.reset();
     this.buffer = Buffer.concat([this.buffer, chunk]);
-    if (this.buffer.length > 4096) { this.reset(); throw new Error('Invalid headphone response. Reconnect your QC45.'); }
     const frames: Frame[] = [];
     while (this.buffer.length >= 4) {
+      if (!this.validHeader()) { this.buffer = this.buffer.subarray(1); continue; }
       const size = this.buffer[3] + 4;
       if (this.buffer.length < size) break;
       frames.push({ block: this.buffer[0], fn: this.buffer[1], op: this.buffer[2] & 15, payload: Buffer.from(this.buffer.subarray(4, size)) });
       this.buffer = this.buffer.subarray(size);
     }
+    // Fewer than 4 bytes cannot be judged yet, but a leading byte that is already invalid is dropped now.
+    while (this.buffer.length && this.buffer[0] > 0x7f) this.buffer = this.buffer.subarray(1);
+    // Start the partial-frame clock when a new incomplete frame begins.
+    this.partialSince = !this.buffer.length ? 0 : frames.length || !this.partialSince ? now : this.partialSince;
     return frames;
   }
-  reset() { this.buffer = Buffer.alloc(0); }
+  reset() { this.buffer = Buffer.alloc(0); this.partialSince = 0; }
 }
 const errors: Record<number, string> = {
   1: 'The headphones rejected the setting format.', 3: 'This feature is unavailable on these headphones.',
@@ -140,7 +152,8 @@ export function resolveModeSlots(profiles: ModeProfile[]): { quiet: number; awar
 
 export class Qc45 extends EventEmitter {
   private decoder = new FrameDecoder();
-  private pending: { block: number; fn: number; requestOp: number; responseAddress?: Buffer; responseMatch?: (frame: Frame) => boolean; resolve: (frame: Frame) => void; reject: (e: Error) => void; timer: NodeJS.Timeout } | null = null;
+  private pending: { block: number; fn: number; requestOp: number; responseAddress?: Buffer; responseMatch?: (frame: Frame) => boolean; resolve: (frame: Frame) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; retried: boolean } | null = null;
+  private stale: { block: number; fn: number; responseAddress?: Buffer; until: number }[] = [];
   private sourceChangeInProgress = false;
   private lastWrite = 0;
   private active = false;
@@ -154,6 +167,7 @@ export class Qc45 extends EventEmitter {
     if (!this.modeSlots || index === null) return null;
     return index === this.modeSlots.quiet ? ListeningMode.Quiet : index === this.modeSlots.aware ? ListeningMode.Aware : ListeningMode.Custom;
   }
+  private get staleMs() { return Math.min(1000, this.timeout / 2); }
   constructor(private transport: Transport, private timeout = 4500) {
     super();
     transport.on('data', (hex: string) => {
@@ -161,9 +175,9 @@ export class Qc45 extends EventEmitter {
       try {
         for (const frame of this.decoder.push(Buffer.from(hex, 'hex'))) {
           const p = this.pending;
-          if (p && frame.block === p.block && frame.fn === p.fn && (p.requestOp !== 1 || frame.op === 3 || frame.op === 4)
+          if (p && !this.isStale(frame) && frame.block === p.block && frame.fn === p.fn && (p.requestOp !== 1 || frame.op === 3 || frame.op === 4)
             && (frame.op === 4 || ((!p.responseAddress || frame.payload.subarray(0, 6).equals(p.responseAddress)) && (!p.responseMatch || p.responseMatch(frame))))) {
-            this.pending = null; clearTimeout(p.timer);
+            this.pending = null; clearTimeout(p.timer); if (p.retried) this.markStale(p);
             if (frame.op === 4) p.reject(new Error(errors[frame.payload[0]] ?? `Headphones returned error ${frame.payload[0] ?? 'unknown'}.`));
             else if ([3, 6, 7].includes(frame.op)) p.resolve(frame);
             else p.reject(new Error('Unexpected headphone response. Reconnect and retry.'));
@@ -182,12 +196,12 @@ export class Qc45 extends EventEmitter {
     transport.on('disconnected', () => this.invalidate(new Error('Headphones disconnected. Turn them on and reconnect.')));
   }
   private invalidate(error: Error) {
-    this.active = false; this.observedRawMode = null; this.modeSlots = null; this.profiles = []; this.decoder.reset();
+    this.active = false; this.observedRawMode = null; this.modeSlots = null; this.profiles = []; this.decoder.reset(); this.stale = [];
     if (this.pending) { clearTimeout(this.pending.timer); this.pending.reject(error); this.pending = null; }
     this.emit('lost', error);
   }
   async connect(address: string, confirmedQc45: boolean, existingOnly = false) {
-    this.decoder.reset(); this.observedRawMode = null; this.modeSlots = null; this.profiles = [];
+    this.decoder.reset(); this.stale = []; this.observedRawMode = null; this.modeSlots = null; this.profiles = [];
     const info = await this.transport.request('connect', { address, channel: 8, ...(existingOnly ? { existingOnly: true } : {}) });
     if ((info?.productId && info.productId !== 0x4039) || (!info?.productId && !confirmedQc45)) {
       await this.transport.request('close');
@@ -213,28 +227,49 @@ export class Qc45 extends EventEmitter {
   async exchange(block: number, fn: number, op: number, payload: number[] | Buffer = []): Promise<Frame> {
     return this.requestFrame(block, fn, op, payload);
   }
+  private markStale(p: { block: number; fn: number; responseAddress?: Buffer }) {
+    // A reply to an abandoned or re-sent request may still arrive. Remember it briefly so it cannot satisfy a later request for the same block/fn.
+    const now = Date.now();
+    this.stale = this.stale.filter(s => s.until > now);
+    this.stale.push({ block: p.block, fn: p.fn, responseAddress: p.responseAddress, until: now + this.staleMs });
+  }
+  private isStale(frame: Frame): boolean {
+    const now = Date.now();
+    return this.stale.some(s => s.until > now && s.block === frame.block && s.fn === frame.fn && (!s.responseAddress || frame.payload.subarray(0, 6).equals(s.responseAddress)));
+  }
   private async requestFrame(block: number, fn: number, op: number, payload: number[] | Buffer = [], options: { optional?: boolean; responseAddress?: Buffer; responseMatch?: (frame: Frame) => boolean; timeoutMessage?: string } = {}): Promise<Frame> {
     if (!this.active) throw new Error('Connect your QC45 first.');
     if (this.pending) throw new Error('A headphone command is already in progress.');
+    const bytes = packet(block, fn, op, payload).toString('hex');
     return new Promise<Frame>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const p = this.pending = { block, fn, requestOp: op, responseAddress: options.responseAddress, responseMatch: options.responseMatch, resolve, reject, timer: undefined as unknown as NodeJS.Timeout, retried: false as boolean };
+      const limit = options.optional ? Math.min(this.timeout, 1800) : this.timeout;
+      const onTimeout = () => {
+        if (this.pending !== p) return;
         if (options.optional) {
           // Optional firmware metadata may be unsupported without an ERROR
           // reply. Leave the working audio/control connection untouched.
-          this.pending = null;
+          this.pending = null; this.markStale(p);
           reject(new Error(options.timeoutMessage ?? 'Connected device information did not respond.'));
           return;
         }
+        // One missed reply is common on a busy link: re-send the same request once.
+        // Either reply satisfies it; a duplicate is discarded by the stale guard.
+        if (!p.retried) { p.retried = true; send(); return; }
         this.invalidate(new Error('The headphones did not respond. Close the Bose app, then reconnect.'));
         void this.transport.request('close').catch(() => {});
-      }, options.optional ? Math.min(this.timeout, 1800) : this.timeout);
-      this.pending = { block, fn, requestOp: op, responseAddress: options.responseAddress, responseMatch: options.responseMatch, resolve, reject, timer };
-      const delay = Math.max(0, 200 - (Date.now() - this.lastWrite));
-      setTimeout(() => {
-        if (!this.pending || this.pending.timer !== timer || !this.active) return;
-        this.lastWrite = Date.now();
-        this.transport.request('write', { hex: packet(block, fn, op, payload).toString('hex') }).catch(error => this.invalidate(error));
-      }, delay);
+      };
+      const send = () => {
+        // Hold the write until a stale reply for this same request can no longer arrive.
+        const now = Date.now(), staleWait = Math.max(0, ...this.stale.filter(s => s.block === block && s.fn === fn).map(s => s.until - now));
+        setTimeout(() => {
+          if (this.pending !== p || !this.active) return;
+          this.lastWrite = Date.now();
+          clearTimeout(p.timer); p.timer = setTimeout(onTimeout, limit);
+          this.transport.request('write', { hex: bytes }).catch(error => this.invalidate(error));
+        }, Math.max(0, 200 - (now - this.lastWrite), staleWait));
+      };
+      send();
     });
   }
   private async get(block: number, fn: number): Promise<Buffer> {
@@ -439,14 +474,22 @@ export class Qc45 extends EventEmitter {
     // Explicit user selections request the headphone's own spoken mode name.
     // Passive discovery and physical-button synchronization never switch modes.
     await this.exchange(31, 3, 5, [index, 1]);
-    await new Promise(r => setTimeout(r, 350));
-    if (await this.readMode() !== value) throw new Error('Listening mode did not change. Please retry.');
+    // The change applies asynchronously: poll, and accept a pushed mode notification as proof.
+    for (const delay of [250, 350, 500, 750, 1000]) {
+      await new Promise(r => setTimeout(r, delay));
+      if (!this.active) throw new Error('Headphones disconnected. Turn them on and reconnect.');
+      if (this.latestMode === value || await this.readMode() === value) return;
+    }
+    throw new Error('Listening mode did not change. Please retry.');
   }
   async eq(values: [number, number, number]) {
     if (values.length !== 3 || !values.every(v => Number.isInteger(v) && v >= -10 && v <= 10)) throw new Error('EQ values must be whole numbers from −10 to +10.');
     for (let band = 0; band < 3; band++) await this.exchange(1, 7, 2, [values[band] & 255, band]);
-    const actual = parseEq(await this.get(1, 7));
-    if (!actual.every((v, i) => v === values[i])) throw new Error('The headphones did not keep every EQ setting. Refresh to see the current values.');
+    for (const delay of [0, 150, 300, 500]) {
+      if (delay) await new Promise(r => setTimeout(r, delay));
+      if (parseEq(await this.get(1, 7)).every((v, i) => v === values[i])) return;
+    }
+    throw new Error('The headphones did not keep every EQ setting. Refresh to see the current values.');
   }
   async multipoint(enabled: boolean) {
     if (typeof enabled !== 'boolean') throw new Error('Invalid multipoint setting.');
@@ -470,6 +513,10 @@ export class Qc45 extends EventEmitter {
   async sidetone(value: number) {
     if (!Number.isInteger(value) || value < 0 || value > 3) throw new Error('Invalid self voice level.');
     await this.exchange(1, 11, 2, [1, value]);
-    if ((await this.get(1, 11))[1] !== value) throw new Error('Self voice did not change. Please retry.');
+    for (const delay of [0, 150, 300, 500]) {
+      if (delay) await new Promise(r => setTimeout(r, delay));
+      if ((await this.get(1, 11))[1] === value) return;
+    }
+    throw new Error('Self voice did not change. Please retry.');
   }
 }

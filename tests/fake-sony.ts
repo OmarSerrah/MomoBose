@@ -8,6 +8,7 @@ export class FakeSonyTransport extends EventEmitter {
   packets: { type: number; sequence: number; payload: Buffer }[] = [];
   ignoreChanges = false;
   silence = false;
+  dropNext = 0;
   ackOnly = false;
   bluetoothConnected = true;
   includeLocalAddress = true;
@@ -49,6 +50,7 @@ export class FakeSonyTransport extends EventEmitter {
     if (frame.type === 1) return {};
     this.packets.push(frame);
     if (this.silence) return {};
+    if (this.dropNext > 0) { this.dropNext--; return {}; }
     const p = frame.payload, [op, inquiry] = p;
     let response: Buffer | undefined;
     if (op === 0) response = Buffer.from(this.protocol === 'v1' ? [1, 0, 0x70, 0] : [1, 0, 0, 0, 1, 0, 0, 0]);

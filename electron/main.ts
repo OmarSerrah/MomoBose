@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray, screen, shell, po
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { Controller } from './controller';
+import { validate } from './validate';
 import { Qc45 } from './bmap';
 import { NativeBridge } from './native';
 import { UpdateManager } from './updates';
@@ -22,6 +23,12 @@ let controller: Controller | undefined;
 let bridge: NativeBridge | undefined;
 let current: AppState;
 const demo = process.argv.includes('--demo');
+// `args` in setLoginItemSettings only works on Windows; on macOS a login launch is detected from the OS.
+const launchedHidden = () => {
+  if (process.argv.includes('--hidden')) return true;
+  if (process.platform !== 'darwin') return false;
+  try { const login = app.getLoginItemSettings(); return Boolean(login.wasOpenedAtLogin || (login as { wasOpenedAsHidden?: boolean }).wasOpenedAsHidden); } catch { return false; }
+};
 const demoAPI = createDemoAPI(process.env.MOMOBOSE_DEMO_AIRPODS ? parseInt(process.env.MOMOBOSE_DEMO_AIRPODS, 16) : undefined);
 const devURL = process.env.MOMOBOSE_DEV_URL;
 const root = path.resolve(__dirname, '..');
@@ -51,23 +58,6 @@ function loadPreferences(): Preferences {
 }
 function allowedSender(event: Electron.IpcMainInvokeEvent) {
   if (!windows().some(w => w.webContents === event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('Unknown MomoBose window.');
-}
-function validate(input: unknown): Command {
-  if (!input || typeof input !== 'object') throw new Error('Invalid action.');
-  const c = input as Record<string, any>;
-  if (!['discover', 'connect', 'disconnect', 'refresh', 'selectOutput', 'sources', 'sourceConnect', 'sourceDisconnect', 'sourceReplace', 'volume', 'mode', 'eq', 'multipoint', 'sidetone', 'preferences', 'openSettings', 'showWindow', 'dismissError', 'quit'].includes(c.type)) throw new Error('Unknown action.');
-  if (['sourceConnect', 'sourceDisconnect', 'sourceReplace'].includes(c.type) && (typeof c.address !== 'string' || !/^([a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(c.address))) throw new Error('Invalid source address.');
-  if (c.type === 'sourceReplace' && (typeof c.oldAddress !== 'string' || !/^([a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(c.oldAddress))) throw new Error('Invalid source to replace.');
-  if (c.type === 'connect' && (typeof c.address !== 'string' || typeof c.confirmedQc45 !== 'boolean')) throw new Error('Invalid headphone selection.');
-  if (c.type === 'connect' && c.existingOnly !== undefined && typeof c.existingOnly !== 'boolean') throw new Error('Invalid connection mode.');
-  if (['mode', 'sidetone'].includes(c.type) && !Number.isInteger(c.value)) throw new Error('Invalid setting.');
-  if (c.type === 'volume' && (!Number.isInteger(c.value) || c.value < 0 || c.value > 100)) throw new Error('Volume must be between 0 and 100.');
-  if (c.type === 'preferences' && c.value?.appearance !== undefined && !['system', 'light', 'dark'].includes(c.value.appearance)) throw new Error('Choose System, Light, or Dark.');
-  if (c.type === 'eq' && (!Array.isArray(c.value) || c.value.length !== 3 || !c.value.every((v: unknown) => Number.isInteger(v) && Number(v) >= -10 && Number(v) <= 10))) throw new Error('Invalid equalizer.');
-  if (c.type === 'multipoint' && typeof c.value !== 'boolean') throw new Error('Invalid multipoint setting.');
-  if (c.type === 'preferences' && (!c.value || typeof c.value !== 'object' || Array.isArray(c.value))) throw new Error('Invalid preferences.');
-  if (c.type === 'openSettings' && !['bluetooth', 'sound', 'permissions', 'airpods'].includes(c.page)) throw new Error('Unknown settings page.');
-  return c as Command;
 }
 async function command(input: unknown) {
   try {
@@ -154,7 +144,7 @@ function contextMenu() {
     { label: `MomoBose · ${current.device?.name ?? 'QuietComfort 45'}`, enabled: false },
     { label: connected ? `Battery ${current.settings.battery ?? '—'}% · ${current.audio.isDefault ? 'Audio ready' : 'Check audio output'}` : current.audio.available ? 'Audio connected · controls offline' : 'Not connected', enabled: false },
     { type: 'separator' },
-    { label: connected ? 'Disconnect' : 'Connect to this computer', enabled: !current.busy && Boolean(current.device), click: () => { void command(connected ? { type: 'disconnect' } : { type: 'connect', address: current.device!.address, confirmedQc45: true }); } },
+    { label: connected ? 'Disconnect' : 'Connect to this computer', enabled: !current.busy && Boolean(current.device), click: () => { void command(connected ? { type: 'disconnect' } : { type: 'connect', address: current.device!.address, confirmedQc45: family !== 'unknown' }); } },
     ...(['bose', 'sony'].includes(family) ? [{ label: family === 'sony' ? 'Noise cancelling' : 'Quiet', type: 'radio' as const, checked: current.settings.mode === ListeningMode.Quiet, enabled: enabled && current.settings.mode !== null, click: () => { void command({ type: 'mode', value: ListeningMode.Quiet }); } },
     { label: family === 'sony' ? 'Ambient sound' : 'Aware', type: 'radio' as const, checked: current.settings.mode === ListeningMode.Aware, enabled: enabled && current.settings.mode !== null, click: () => { void command({ type: 'mode', value: ListeningMode.Aware }); } },
     ...(family === 'sony' ? [{ label: 'Noise control off', type: 'radio' as const, checked: current.settings.mode === ListeningMode.Off, enabled: enabled && current.settings.mode !== null, click: () => { void command({ type: 'mode', value: ListeningMode.Off }); } }] : []),
@@ -258,8 +248,9 @@ if (single) void app.whenReady().then(async () => {
   nativeTheme.on('updated', updateApplicationIcon);
   nativeTheme.themeSource = current.preferences.appearance;
   main = createWindow();
-  if (process.argv.includes('--hidden')) hideDock();
-  main.once('ready-to-show', () => { if (!process.argv.includes('--hidden')) showMain(); });
+  const hidden = launchedHidden();
+  if (hidden) hideDock();
+  main.once('ready-to-show', () => { if (!hidden) showMain(); });
   refreshApplicationMenu();
   void updates.start();
   powerMonitor.on('suspend', () => { void controller?.suspend(); }); powerMonitor.on('resume', () => controller?.resume());
@@ -270,6 +261,7 @@ if (single) void app.whenReady().then(async () => {
     await startup;
     const selected = current.devices.find(device => device.address === current.preferences.selectedAddress && device.productId === 0x4039)
       ?? current.devices.find(device => device.productId === 0x4039);
+    // Selected by its verified QC45 product ID, so this is an identified device.
     if (selected) await controller!.execute({ type: 'connect', address: selected.address, confirmedQc45: true });
   }
   if (process.argv.includes('--smoke-test')) {
