@@ -1,7 +1,7 @@
 {
   "name": "momobose",
   "productName": "MomoBose",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "private": true,
   "type": "module",
   "description": "Desktop controls for Bose QC45, Sony WH-1000XM4/XM5, and Apple AirPods.",
