@@ -93,6 +93,7 @@ export class SonyHeadset extends EventEmitter {
   private modeValue: number | null = null;
   private rememberedAmbientLevel = 20;
   private rememberedFocusOnVoice = false;
+  get isOpen() { return this.active; }
   get latestMode() { return this.modeValue; }
   constructor(private transport: Transport, private timeout = 4500) {
     super();

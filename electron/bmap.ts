@@ -195,6 +195,7 @@ export class Qc45 extends EventEmitter {
     });
     transport.on('disconnected', () => this.invalidate(new Error('Headphones disconnected. Turn them on and reconnect.')));
   }
+  get isOpen() { return this.active; }
   private invalidate(error: Error) {
     this.active = false; this.observedRawMode = null; this.modeSlots = null; this.profiles = []; this.decoder.reset(); this.stale = [];
     if (this.pending) { clearTimeout(this.pending.timer); this.pending.reject(error); this.pending = null; }
