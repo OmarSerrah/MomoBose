@@ -12,6 +12,11 @@ contextBridge.exposeInMainWorld('momoBose', {
       return () => ipcRenderer.removeListener('momobose:updates:state', listener);
     },
   },
+  onOpenPreferences: (callback: () => void) => {
+    const listener = () => callback();
+    ipcRenderer.on('momobose:open-preferences', listener);
+    return () => ipcRenderer.removeListener('momobose:open-preferences', listener);
+  },
   snapshot: () => ipcRenderer.invoke('momobose:snapshot'),
   command: (command: Command) => ipcRenderer.invoke('momobose:command', command),
   subscribe: (callback: (state: AppState) => void) => {

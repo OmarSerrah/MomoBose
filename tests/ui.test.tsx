@@ -291,3 +291,14 @@ it.each([['off', 'Bluetooth is turned off on this Mac. Turn it on to connect you
     expect(commands).toHaveBeenLastCalledWith({ type: 'openSettings', page: 'bluetooth' });
   }
 });
+it.each(['desktop', 'widget'])('opens Preferences from the keyboard shortcut in the %s view, replacing another dialog', async view => {
+  history.replaceState({}, '', view === 'widget' ? '/?widget=1' : '/');
+  const api = createDemoAPI(); let open!: () => void; const unsubscribe = vi.fn();
+  api.onOpenPreferences = callback => { open = callback; return unsubscribe; }; window.momoBose = api;
+  const { default: App } = await import('../src/App'); const { unmount } = render(<App/>);
+  await screen.findByRole('heading', { name: 'Ghost' });
+  if (view === 'desktop') { fireEvent.click(screen.getByRole('button', { name: /Connection details/ })); expect(screen.getByRole('dialog', { name: 'Connection details' })).toBeDefined(); }
+  act(() => open()); act(() => open());
+  expect(screen.getAllByRole('dialog').map(dialog => dialog.getAttribute('aria-label'))).toEqual(['Preferences']);
+  unmount(); expect(unsubscribe).toHaveBeenCalledOnce();
+});

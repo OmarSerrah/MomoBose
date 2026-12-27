@@ -10,6 +10,13 @@ MomoBose is a desktop companion for Bose QuietComfort 45, Sony WH-1000XM4/WH-100
 
 On macOS, press **Cmd+W** or close the desktop window to keep MomoBose running in the menu bar and remove its Dock icon. Choose **Open MomoBose** from the menu bar icon's right-click menu to bring the full window and Dock icon back. **Cmd+Q** quits the app.
 
+| Shortcut | macOS | Windows |
+| --- | --- | --- |
+| Open Preferences | Cmd+, | Ctrl+, |
+| Refresh headphone status | Cmd+R | Ctrl+R |
+| Close the window, keep running | Cmd+W | Ctrl+W |
+| Quit | Cmd+Q | Ctrl+Q |
+
 ## Why use MomoBose
 
 - View headphone battery and connection/audio status.

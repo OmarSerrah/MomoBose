@@ -94,6 +94,8 @@ export type Command =
   | { type: 'quit' };
 export interface DesktopAPI {
   updates?: UpdateAPI;
+  /** The Preferences keyboard shortcut or menu item was used. */
+  onOpenPreferences?(callback: () => void): () => void;
   snapshot(): Promise<AppState>;
   command(command: Command): Promise<{ ok: boolean; error?: string }>;
   subscribe(callback: (state: AppState) => void): () => void;

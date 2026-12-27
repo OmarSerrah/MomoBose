@@ -12,10 +12,11 @@ vi.mock('electron', async () => {
   });
   class BrowserWindow extends EventEmitter {
     visible = false;
-    webContents = { send: vi.fn(), isDestroyed: () => false, setWindowOpenHandler: vi.fn(), on: vi.fn(), session: { setPermissionRequestHandler: vi.fn() } };
+    webContents = { send: vi.fn(), isDestroyed: () => false, isLoading: vi.fn(() => false), once: vi.fn(), setWindowOpenHandler: vi.fn(), on: vi.fn(), session: { setPermissionRequestHandler: vi.fn() } };
     constructor() { super(); runtime.window = this; }
     isDestroyed() { return false; }
     isVisible() { return this.visible; }
+    isFocused = vi.fn(() => false);
     isMinimized = vi.fn(() => false); restore = vi.fn();
     loadFile = vi.fn(); show = vi.fn(() => { this.visible = true; }); focus = vi.fn(); hide = vi.fn(() => { this.visible = false; });
     getSize = () => [370, 608]; setPosition = vi.fn();
@@ -78,6 +79,9 @@ it.each([false, true])('closes to the tray, restores the Dock on reopen, and qui
     (nativeTheme as any).shouldUseDarkColors = false; nativeTheme.emit('updated');
     expect(app.dock!.setIcon).toHaveBeenLastCalledWith(expect.objectContaining({ path: expect.stringContaining('app-icon-light.png') }));
   }
+  const item = (id: string) => menu.flatMap((entry: any) => entry.submenu).find((entry: any) => entry.id === id);
+  expect(item('preferences')).toMatchObject({ label: 'Preferences…', accelerator: 'CmdOrCtrl+,' });
+  expect(item('refresh')).toMatchObject({ accelerator: 'CmdOrCtrl+R' });
   vi.useFakeTimers();
   // Also cover a quick open/close immediately after hidden startup.
   const close = { preventDefault: vi.fn() };
@@ -103,6 +107,12 @@ it.each([false, true])('closes to the tray, restores the Dock on reopen, and qui
   const widget = runtime.window;
   expect(widget).not.toBe(main);
   expect(widget.isVisible()).toBe(true);
+  // The shortcut opens Preferences in the view being used.
+  widget.isFocused.mockReturnValue(true); main.webContents.send.mockClear();
+  item('preferences').click();
+  expect(widget.webContents.send).toHaveBeenLastCalledWith('momobose:open-preferences');
+  expect(main.webContents.send).not.toHaveBeenCalled(); expect(main.isVisible()).toBe(false);
+  widget.isFocused.mockReturnValue(false);
   widget.emit('close', { preventDefault: vi.fn() });
   expect(widget.isVisible()).toBe(false);
   expect(app.dock!.show).toHaveBeenCalledTimes(dockShows);
@@ -114,6 +124,13 @@ it.each([false, true])('closes to the tray, restores the Dock on reopen, and qui
   expect(main.focus).toHaveBeenCalledOnce();
   expect(main.restore).toHaveBeenCalledOnce();
   if (process.platform === 'darwin') expect(app.dock!.show).toHaveBeenCalledTimes(dockShows + 1);
+  item('preferences').click();
+  expect(main.webContents.send).toHaveBeenLastCalledWith('momobose:open-preferences');
+  // A page that is still loading gets the request once it can handle it.
+  main.webContents.send.mockClear(); main.webContents.isLoading.mockReturnValueOnce(true);
+  item('preferences').click(); expect(main.webContents.send).not.toHaveBeenCalled();
+  main.webContents.once.mock.calls.at(-1)![1]();
+  expect(main.webContents.send).toHaveBeenLastCalledWith('momobose:open-preferences');
   // A delayed Dock hide from a rapid close must not run after reopening.
   main.emit('close', { preventDefault: vi.fn() });
   if (process.platform === 'darwin') expect(app.dock!.isVisible()).toBe(true);
@@ -141,4 +158,23 @@ it.each([false, true])('closes to the tray, restores the Dock on reopen, and qui
   await expect(Promise.resolve().then(runtime.startup)).resolves.toBeUndefined();
   expect(runtime.tray.setToolTip).toHaveBeenCalledTimes(tooltips);
   expect(() => app.emit('before-quit')).not.toThrow();
+});
+
+it.each([['darwin', 'MomoBose', 'Cmd+Q'], ['win32', 'File', 'Ctrl+Q']])('puts Preferences and Quit where %s users expect them', async (platform, label, quit) => {
+  const original = process.platform;
+  Object.defineProperty(process, 'platform', { value: platform });
+  try {
+    vi.resetModules(); vi.clearAllMocks(); runtime.startup = null;
+    const { app, nativeTheme, Menu, powerMonitor } = await import('electron');
+    app.removeAllListeners(); nativeTheme.removeAllListeners(); powerMonitor.removeAllListeners();
+    await import('../electron/main');
+    await vi.waitFor(() => expect(runtime.startup).toBeTypeOf('function'));
+    const menu = vi.mocked(Menu.setApplicationMenu).mock.calls[0][0] as any;
+    expect(menu[0].label).toBe(label);
+    expect(menu[0].submenu).toContainEqual(expect.objectContaining({ label: 'Preferences…', accelerator: 'CmdOrCtrl+,' }));
+    expect(menu[0].submenu.at(-1)).toMatchObject({ label: 'Quit MomoBose', accelerator: quit });
+    const accelerators = menu.flatMap((entry: any) => entry.submenu).map((entry: any) => entry.accelerator).filter(Boolean);
+    expect(new Set(accelerators).size).toBe(accelerators.length);
+    app.emit('before-quit');
+  } finally { Object.defineProperty(process, 'platform', { value: original }); }
 });

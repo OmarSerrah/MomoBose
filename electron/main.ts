@@ -126,6 +126,15 @@ function showMain() {
   if (main.isMinimized()) main.restore();
   main.show(); main.focus();
 }
+function openPreferences() {
+  if (quitting) return;
+  // Stay in the compact view when it is the one in use; otherwise bring up the full window.
+  const compact = widget && !widget.isDestroyed() && widget.isFocused() ? widget : null;
+  if (!compact) showMain();
+  const { webContents } = compact ?? main!;
+  const send = () => { if (!quitting && !webContents.isDestroyed()) webContents.send('momobose:open-preferences'); };
+  if (webContents.isLoading()) webContents.once('did-finish-load', send); else send();
+}
 function toggleWidget() {
   if (!widget || widget.isDestroyed()) widget = createWindow(true);
   if (widget.isVisible()) { widget.hide(); return; }
@@ -175,9 +184,13 @@ function updateMenuItem(): Electron.MenuItemConstructorOptions {
   };
 }
 function refreshApplicationMenu() {
+  // Menu accelerators are the app's keyboard shortcuts. CmdOrCtrl is Cmd on macOS and Ctrl on Windows.
+  const preferencesItem = { id: 'preferences', label: 'Preferences…', accelerator: 'CmdOrCtrl+,', click: openPreferences };
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-    ...(process.platform === 'darwin' ? [{ label: 'MomoBose', submenu: [{ role: 'about' as const }, updateMenuItem(), { type: 'separator' as const }, { role: 'hide' as const }, { role: 'hideOthers' as const }, { type: 'separator' as const }, { label: 'Quit MomoBose', accelerator: 'Cmd+Q', click: () => { quitting = true; app.quit(); } }] }] : []),
+    ...(process.platform === 'darwin' ? [{ label: 'MomoBose', submenu: [{ role: 'about' as const }, updateMenuItem(), { type: 'separator' as const }, preferencesItem, { type: 'separator' as const }, { role: 'hide' as const }, { role: 'hideOthers' as const }, { type: 'separator' as const }, { label: 'Quit MomoBose', accelerator: 'Cmd+Q', click: () => { quitting = true; app.quit(); } }] }]
+      : [{ label: 'File', submenu: [preferencesItem, { type: 'separator' as const }, { label: 'Quit MomoBose', accelerator: 'Ctrl+Q', click: () => { quitting = true; app.quit(); } }] }]),
     { label: 'Edit', submenu: [{ role: 'copy' }, { role: 'selectAll' }] },
+    { label: 'Headphones', submenu: [{ id: 'refresh', label: 'Refresh', accelerator: 'CmdOrCtrl+R', click: () => { if (!current.busy && current.device) void command({ type: 'refresh' }); } }] },
     { label: 'Window', submenu: [{ label: 'Show MomoBose', click: showMain }, { role: 'minimize' }, { id: 'close-window', role: 'close', accelerator: 'CmdOrCtrl+W' }] },
     ...(process.platform === 'darwin' ? [] : [{ label: 'Help', submenu: [updateMenuItem()] }]),
   ]));
