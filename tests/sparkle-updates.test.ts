@@ -92,3 +92,30 @@ it('restores normal app behavior if the native relaunch fails after preparation'
   expect(installFailed).toHaveBeenCalledOnce();
   manager.stop();
 });
+
+it('stops showing "Checking" when no update is found, in the order Sparkle really sends events', async () => {
+  const { updater, manager, publish } = fixture();
+  await manager.start();
+  const session = (sessionInProgress: boolean) => updater.emit('state-changed', { state: { sessionInProgress } });
+  // Recorded from Sparkle 2.9.6. "In progress" repeats after the cycle is already complete.
+  for (let check = 0; check < 2; check++) {
+    session(false); session(true); session(true);
+    expect(manager.state.status).toBe('checking');
+    updater.emit('update-not-available', {}); updater.emit('cycle-complete', {});
+    publish.mockClear(); session(true); session(true);
+    expect(manager.state).toMatchObject({ status: 'idle', message: 'You’re up to date.' });
+    session(false); session(false);
+    expect(manager.state).toMatchObject({ status: 'idle', message: 'You’re up to date.' });
+    expect(publish).not.toHaveBeenCalled();
+  }
+  manager.stop();
+});
+
+it('stops showing "Checking" when a session ends without any result', async () => {
+  const { updater, manager } = fixture();
+  await manager.start(); await manager.check();
+  expect(manager.state.status).toBe('checking');
+  updater.emit('state-changed', { state: { sessionInProgress: false } });
+  expect(manager.state.status).toBe('idle');
+  manager.stop();
+});

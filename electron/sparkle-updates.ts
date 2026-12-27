@@ -9,6 +9,8 @@ export class SparkleUpdateManager {
   private stopped = false;
   private ready = false;
   private preparingInstall = false;
+  // Set once a check has its result, until Sparkle reports that the session is over.
+  private settled = false;
   private startPromise?: Promise<void>;
   private cleanup: (() => void)[] = [];
 
@@ -22,15 +24,24 @@ export class SparkleUpdateManager {
       status: 'available', version: update.displayVersion, percent: null,
       message: 'Continue in the software update window, or download the release manually.',
     }));
-    this.listen('update-not-available', () => this.set({ status: 'idle', version: null, percent: null, message: 'You’re up to date.' }));
+    this.listen('update-not-available', () => {
+      this.settled = true;
+      this.set({ status: 'idle', version: null, percent: null, message: 'You’re up to date.' });
+    });
     this.listen('update-downloaded', ({ update }) => this.set({
       status: 'downloaded', version: update.displayVersion, percent: 100,
       message: 'The update is ready. Complete installation in the software update window.',
     }));
     this.listen('state-changed', ({ state }) => {
-      if (state.sessionInProgress && this.state.status === 'idle') this.set({ status: 'checking', message: null });
+      // Sparkle still reports a session in progress for a moment after `cycle-complete`,
+      // or while its "up to date" dialog is open. That is not a new check.
+      if (!state.sessionInProgress) {
+        this.settled = false;
+        if (this.state.status === 'checking') this.set({ status: 'idle' });
+      } else if (!this.settled && this.state.status === 'idle') this.set({ status: 'checking', message: null });
     });
     this.listen('cycle-complete', () => {
+      this.settled = true;
       if (this.state.status === 'checking') this.set({ status: 'idle' });
     });
     this.listen('error', () => this.fail());
@@ -79,6 +90,7 @@ export class SparkleUpdateManager {
     if (this.stopped || !this.ready) return;
     try {
       if (!this.updater.getState().canCheckForUpdates) return;
+      this.settled = false;
       this.set({ status: 'checking', message: null, version: null, percent: null });
       this.updater.checkForUpdates();
     } catch { this.fail(); }
